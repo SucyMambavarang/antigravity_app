@@ -36,7 +36,30 @@ EXPECTED_KEYSTORE_SHA256 = (
 )
 EXPECTED_KEYSTORE_SHA256_HEX = EXPECTED_KEYSTORE_SHA256.replace(":", "").lower()
 
-LIVE_BRIDGE_LAN_HOST = "192.168.8.101"
+def _detect_live_bridge_lan_host() -> str:
+    env_host = os.environ.get("AGY_BRIDGE_LAN_HOST", "").strip()
+    if env_host:
+        return env_host
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open("http://127.0.0.1:8765/api/ping", timeout=0.6) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            for ip in data.get("ips") or []:
+                if isinstance(ip, str) and ip.startswith("192.168.") and not ip.startswith("192.168.200."):
+                    return ip
+    except Exception:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if ip.startswith("192.168.") and not ip.startswith("192.168.200."):
+                return ip
+    except Exception:
+        pass
+    return "192.168.8.101"
+
+
+LIVE_BRIDGE_LAN_HOST = _detect_live_bridge_lan_host()
 LIVE_BRIDGE_LOCAL_HOST = "127.0.0.1"
 LIVE_BRIDGE_PORT = 8765
 LIVE_UDP_PORT = 8766
