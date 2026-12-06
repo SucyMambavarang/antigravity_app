@@ -28,6 +28,7 @@ Using Antigravity directly in a mobile browser comes with a few practical annoya
 - **Forever Background Persistence**: Combines a low-priority `specialUse` Foreground Service (`KeepAliveService`), `RENDERER_PRIORITY_IMPORTANT` (non-waived sandboxed renderer), `PersistentWebView` anti-hidden throttling, full `configChanges` retention, and 1-tap system battery optimization whitelist support to prevent background reloads.
 - **Low-Latency Streaming & Fast Image Uploads**: Maintains a low-latency Wi-Fi lock (`WIFI_MODE_FULL_LOW_LATENCY`), 25s HTTP/2 & proxy NAT keep-alive heartbeats, instant network-switch socket warm-up, preconnect hints, off-main-thread cookie flushing, and automatic background compression for large screenshot/photo uploads (~20x faster over proxies).
 - **Three-Finger Tap Control Panel**: Tap anywhere with 3 fingers (or long-press Back / press Menu) to view live RTT latency, toggle keep-alive / battery whitelist / image upload acceleration, flush stale sockets, switch Google accounts, or reset session cookies.
+- **Cloud / Auto / Local Direct Tri-Mode & PC Bridge (`pc_bridge/`)**: Seamlessly switch between Google Cloud (`antigravity.google.com`), USB ADB Reverse (`127.0.0.1:8765`, `<1ms`), and LAN / WireGuard / Tailscale (`192.168.x.x:8765`, `10.x.x.x:8765`, `<3ms`) with 1-tap subnet auto-discovery—preserving all Cloud login cookies across mode switches and app upgrades.
 
 ### 📱 Quick Download
 Download the latest pre-built `Antigravity-Mobile.apk` from the [Releases Page](https://github.com/SucyMambavarang/antigravity_app/releases).
@@ -56,6 +57,7 @@ Output APK: `app/build/outputs/apk/debug/app-debug.apk`
 - **后台永久常驻防刷新**：内置静默前台保活服务（`KeepAliveService`）+ 锁定渲染进程高优先级（`RENDERER_PRIORITY_IMPORTANT` 禁后台降级回收）+ `PersistentWebView` 防休眠节流 + 全量 `configChanges` 免重建 + 一键申请系统省电白名单，切后台不再动辄刷新重载。
 - **低延迟流式传输与大图秒传优化**：持有 `WIFI_MODE_FULL_LOW_LATENCY` 低延迟网卡锁、25 秒轻量 HTTP/2 保活心跳（防止代理/NAT 半开死连接卡顿 30 秒）、切网自动预热连接池、异步刷盘 Cookie，并内置大图上传后台智能压缩（手机高清截图/照片体积直降 90%+，跨代理上传提速约 20 倍）。
 - **三指轻点控制面板**：任意页面**三指轻点屏幕**（或长按返回键 / 菜单键）呼出控制面板，支持实时测速（RTT 毫秒延迟）、一键开关后台保活/省电白名单/图片上传加速、无损刷新连接池、切换谷歌账号及清除缓存重登。
+- **云端 / 自动切流 / 本地极速直连三模架构（附配套电脑端桥接服务 `pc_bridge/`）**：支持 USB 数据线 `adb reverse` 极速通道（`<1ms`）、同 Wi-Fi 局域网与异地组网（`192.168.x` / `10.x`）并发自动扫描秒连、以及离线自动回退云端；本地与云端配置物理隔离，覆盖升级或来回切模式 **100% 保留原有谷歌账号登录态**。
 
 ### 📱 安装包下载
 前往 GitHub 仓库的 [Releases 发行页](https://github.com/SucyMambavarang/antigravity_app/releases) 直接下载 `Antigravity-Mobile.apk`。
