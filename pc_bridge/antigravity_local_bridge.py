@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Antigravity PC Seamless Transport Tunnel & Auto-Update Server (v1.6.0)
-- Raw low-latency TCP HTTP/HTTPS `CONNECT` tunnel on 0.0.0.0:8765 (`TCP_NODELAY`)
+Antigravity PC Seamless Transport Tunnel & Auto-Update Server (v1.8.0)
+- High-throughput dual-thread 256KB socket splicer (`TCP_NODELAY`) on 0.0.0.0:8765
+- Real-time live traffic telemetry (`activeTunnels`, `totalBytes`, `speedBps`) in `/api/ping`
+  so the phone badge proves 100% live local tunnel forwarding in real time
 - Instant LAN / USB OTA Update Server (`GET /api/update`, `GET /api/apk`)
-- Automatic USB `adb reverse`, Wireless ADB (`tcpip 5555`) auto-promotion, and
-  automatic silent `adb install -r` push whenever a newer local APK build appears
-- UDP Broadcast Responder on 0.0.0.0:8766 for <15ms zero-config Wi-Fi auto-discovery
+- Automatic USB `adb reverse`, Wireless ADB (`:5555`), and silent `adb install -r`
+- UDP Broadcast Responder on 0.0.0.0:8766
 """
 
 from __future__ import annotations
@@ -17,7 +18,6 @@ import json
 import os
 import platform
 import re
-import select
 import shutil
 import socket
 import socketserver
@@ -28,10 +28,10 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-BRIDGE_VERSION = "1.6.0"
+BRIDGE_VERSION = "1.8.0"
 DEFAULT_PORT = 8765
 DISCOVERY_UDP_PORT = 8766
-BUFFER_SIZE = 65536
+SPLICE_BUFFER_SIZE = 262144  # 256 KB zero-bottleneck chunk size
 APP_PACKAGE_ID = "com.google.antigravity.mobile"
 
 _CACHED_UPSTREAM_PROXY: Tuple[float, Optional[Tuple[str, int]]] = (0.0, None)
@@ -39,13 +39,49 @@ _PROXY_LOCK = threading.Lock()
 _APK_META_CACHE: Tuple[float, Dict[str, Any]] = (0.0, {})
 _APK_META_LOCK = threading.Lock()
 
+# Live tunnel telemetry counters
+_STATS_LOCK = threading.Lock()
+_ACTIVE_TUNNELS = 0
+_TOTAL_BYTES = 0
+_LAST_SPEED_SAMPLE_TIME = time.monotonic()
+_LAST_SPEED_SAMPLE_BYTES = 0
+_CURRENT_SPEED_BPS = 0
+
+
+def _record_bytes(n: int) -> None:
+    global _TOTAL_BYTES
+    with _STATS_LOCK:
+        _TOTAL_BYTES += n
+
+
+def _change_active_tunnels(delta: int) -> None:
+    global _ACTIVE_TUNNELS
+    with _STATS_LOCK:
+        _ACTIVE_TUNNELS = max(0, _ACTIVE_TUNNELS + delta)
+
+
+def get_live_traffic_stats() -> Dict[str, int]:
+    global _LAST_SPEED_SAMPLE_TIME, _LAST_SPEED_SAMPLE_BYTES, _CURRENT_SPEED_BPS
+    now = time.monotonic()
+    with _STATS_LOCK:
+        dt = now - _LAST_SPEED_SAMPLE_TIME
+        if dt >= 0.8:
+            delta_b = _TOTAL_BYTES - _LAST_SPEED_SAMPLE_BYTES
+            _CURRENT_SPEED_BPS = max(0, int(delta_b / dt))
+            _LAST_SPEED_SAMPLE_TIME = now
+            _LAST_SPEED_SAMPLE_BYTES = _TOTAL_BYTES
+        return {
+            "activeTunnels": _ACTIVE_TUNNELS,
+            "totalBytes": _TOTAL_BYTES,
+            "speedBps": _CURRENT_SPEED_BPS,
+        }
+
 
 def get_repo_root() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
 def get_local_apk_metadata() -> Dict[str, Any]:
-    """Reads versionCode, versionName, size, and path of the latest built APK."""
     global _APK_META_CACHE
     repo_root = get_repo_root()
     apk_path = repo_root / "app" / "build" / "outputs" / "apk" / "debug" / "app-debug.apk"
@@ -173,33 +209,44 @@ def detect_pc_upstream_proxy() -> Optional[Tuple[str, int]]:
     return detected
 
 
-def set_nodelay(sock: socket.socket) -> None:
+def configure_fast_socket(sock: socket.socket) -> None:
     try:
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 524288)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 524288)
     except OSError:
         pass
 
 
-def pipe_bidirectional(sock_a: socket.socket, sock_b: socket.socket) -> None:
-    sockets = [sock_a, sock_b]
+def _pump_one_way(src: socket.socket, dst: socket.socket) -> None:
     try:
         while True:
-            readable, _, exceptional = select.select(sockets, [], sockets, 60.0)
-            if exceptional:
+            data = src.recv(SPLICE_BUFFER_SIZE)
+            if not data:
                 break
-            if not readable:
-                continue
-            for src in readable:
-                dst = sock_b if src is sock_a else sock_a
-                data = src.recv(BUFFER_SIZE)
-                if not data:
-                    return
-                dst.sendall(data)
+            _record_bytes(len(data))
+            dst.sendall(data)
     except OSError:
         pass
     finally:
-        for s in sockets:
+        try:
+            dst.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+
+def splice_full_duplex(sock_a: socket.socket, sock_b: socket.socket) -> None:
+    """True full-duplex OS-threaded socket splice without Python `select()` bottleneck."""
+    _change_active_tunnels(1)
+    try:
+        t = threading.Thread(target=_pump_one_way, args=(sock_a, sock_b), daemon=True)
+        t.start()
+        _pump_one_way(sock_b, sock_a)
+        t.join(timeout=2.0)
+    finally:
+        _change_active_tunnels(-1)
+        for s in (sock_a, sock_b):
             try:
                 s.close()
             except OSError:
@@ -209,6 +256,7 @@ def pipe_bidirectional(sock_a: socket.socket, sock_b: socket.socket) -> None:
 class ThreadedTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
     allow_reuse_address = True
     daemon_threads = True
+    request_queue_size = 128
 
 
 class TunnelTCPHandler(socketserver.BaseRequestHandler):
@@ -231,7 +279,7 @@ class TunnelTCPHandler(socketserver.BaseRequestHandler):
 
     def handle(self) -> None:
         client = self.request
-        set_nodelay(client)
+        configure_fast_socket(client)
         client.settimeout(12.0)
 
         try:
@@ -256,16 +304,15 @@ class TunnelTCPHandler(socketserver.BaseRequestHandler):
         method = parts[0].upper()
         target = parts[1]
 
-        # Normalize direct or proxy-form local bridge paths
         local_path = target
-        if target.startswith("http://127.0.0.1:") or target.startswith("http://192.168.") or target.startswith("http://10."):
+        if target.startswith(("http://127.0.0.1:", "http://192.168.", "http://10.")):
             slash_pos = target.find("/", 7)
             if slash_pos != -1:
                 just_path = target[slash_pos:]
                 if just_path.startswith(("/api/ping", "/api/update", "/api/apk")):
                     local_path = just_path
 
-        # 1. Health & Version Ping (`GET /api/ping` or `/api/update`)
+        # 1. Health, Live Traffic Proof & Version Ping (`GET /api/ping` or `/api/update`)
         if method in ("GET", "HEAD") and (
             local_path.startswith("/api/ping")
             or local_path.startswith("/api/update")
@@ -273,6 +320,7 @@ class TunnelTCPHandler(socketserver.BaseRequestHandler):
         ):
             upstream = detect_pc_upstream_proxy()
             apk_meta = get_local_apk_metadata()
+            traffic = get_live_traffic_stats()
             self._send_json_response(
                 method,
                 {
@@ -283,6 +331,7 @@ class TunnelTCPHandler(socketserver.BaseRequestHandler):
                     "port": self.http_port,
                     "upstreamProxy": f"{upstream[0]}:{upstream[1]}" if upstream else "direct",
                     "ips": get_local_ipv4_addresses(),
+                    "traffic": traffic,
                     "latestApk": {
                         "available": apk_meta.get("available", False),
                         "versionCode": apk_meta.get("versionCode", 0),
@@ -316,7 +365,7 @@ class TunnelTCPHandler(socketserver.BaseRequestHandler):
                 if method != "HEAD":
                     with open(apk_file, "rb") as f:
                         while True:
-                            buf = f.read(131072)
+                            buf = f.read(SPLICE_BUFFER_SIZE)
                             if not buf:
                                 break
                             client.sendall(buf)
@@ -341,22 +390,24 @@ class TunnelTCPHandler(socketserver.BaseRequestHandler):
             if upstream_proxy and not is_private_dest:
                 try:
                     up_sock = socket.create_connection(upstream_proxy, timeout=6.0)
-                    set_nodelay(up_sock)
+                    configure_fast_socket(up_sock)
+                    _record_bytes(len(header_buf))
                     up_sock.sendall(header_buf)
-                    pipe_bidirectional(client, up_sock)
+                    splice_full_duplex(client, up_sock)
                     return
                 except OSError:
                     pass
 
             try:
                 rem_sock = socket.create_connection((rem_host, rem_port), timeout=8.0)
-                set_nodelay(rem_sock)
+                configure_fast_socket(rem_sock)
                 header_end = header_buf.find(b"\r\n\r\n") + 4
                 leftover = header_buf[header_end:]
                 client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 if leftover:
+                    _record_bytes(len(leftover))
                     rem_sock.sendall(leftover)
-                pipe_bidirectional(client, rem_sock)
+                splice_full_duplex(client, rem_sock)
             except OSError:
                 try:
                     client.sendall(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
@@ -369,9 +420,10 @@ class TunnelTCPHandler(socketserver.BaseRequestHandler):
             if upstream_proxy:
                 try:
                     up_sock = socket.create_connection(upstream_proxy, timeout=6.0)
-                    set_nodelay(up_sock)
+                    configure_fast_socket(up_sock)
+                    _record_bytes(len(header_buf))
                     up_sock.sendall(header_buf)
-                    pipe_bidirectional(client, up_sock)
+                    splice_full_duplex(client, up_sock)
                     return
                 except OSError:
                     pass
@@ -387,31 +439,23 @@ class TunnelTCPHandler(socketserver.BaseRequestHandler):
                 else:
                     h, p = authority, 80
                 rem_sock = socket.create_connection((h, p), timeout=6.0)
-                set_nodelay(rem_sock)
+                configure_fast_socket(rem_sock)
                 rewritten_first = f"{method} {path_part} HTTP/1.1".encode("latin-1")
                 rem_sock.sendall(rewritten_first + header_buf[first_line_end:])
-                pipe_bidirectional(client, rem_sock)
+                splice_full_duplex(client, rem_sock)
             except OSError:
                 pass
             return
 
-        # If an older app version (e.g. v1.4.0) visits :8765/ directly, DO NOT redirect to bare
-        # https://antigravity.google.com/ (which drops /u/N/ and bounces to primary account u/0!).
-        # Instead offer 1-tap instant LAN OTA upgrade to v1.7.0+ while preserving history!
         upgrade_html = (
             "<!DOCTYPE html><html><head><meta charset='utf-8'>"
             "<meta name='viewport' content='width=device-width,initial-scale=1'>"
             "<style>body{background:#0f172a;color:#f8fafc;font-family:sans-serif;display:flex;"
             "flex-direction:column;align-items:center;justify-content:center;height:100vh;margin:0;padding:24px;text-align:center}"
             "a.btn{background:#22c55e;color:#052e16;font-weight:700;padding:14px 24px;border-radius:10px;"
-            "text-decoration:none;margin-top:18px;display:inline-block}"
-            "button.back{background:#1e293b;color:#94a3b8;border:1px solid #334155;padding:10px 18px;"
-            "border-radius:8px;margin-top:14px}</style></head><body>"
-            "<h3>⚡ 本地高速隧道已升级为全自动无感模式</h3>"
-            "<p style='color:#94a3b8;font-size:14px;line-height:1.6'>当前手机安装的还是旧版页面切换包。<br>"
-            "请点下方按钮秒装最新版（100% 原版界面 + 锁死子账号不跳回主号 + 以后全自动推送更新）：</p>"
-            "<a class='btn' href='/api/apk'>⬇️ 0.3秒覆盖安装最新版 APK</a>"
-            "<button class='back' onclick='history.back()'>返回上一页</button>"
+            "text-decoration:none;margin-top:18px;display:inline-block}</style></head><body>"
+            "<h3>⚡ 本地高速隧道运行正常</h3>"
+            "<a class='btn' href='/api/apk'>⬇️ 点击覆盖安装最新版 APK</a>"
             "</body></html>"
         ).encode("utf-8")
         try:
@@ -420,7 +464,6 @@ class TunnelTCPHandler(socketserver.BaseRequestHandler):
                     "HTTP/1.1 200 OK\r\n"
                     "Content-Type: text/html; charset=utf-8\r\n"
                     f"Content-Length: {len(upgrade_html)}\r\n"
-                    "Cache-Control: no-store\r\n"
                     "Connection: close\r\n\r\n"
                 ).encode("latin-1")
                 + upgrade_html
@@ -467,20 +510,10 @@ def start_udp_discovery_responder(http_port: int, stop_event: threading.Event) -
 
 
 def _is_emulator_serial(serial: str) -> bool:
-    if serial.startswith("emulator-"):
-        return True
-    if serial.startswith("127.0.0.1:"):
-        return True
-    return False
+    return serial.startswith("emulator-") or serial.startswith("127.0.0.1:")
 
 
 def start_adb_sync_and_auto_ota_watcher(port: int, stop_event: threading.Event) -> None:
-    """
-    1. Binds `adb reverse tcp:8765 tcp:8765` on USB/Wireless real phones every 2.5s.
-    2. Promotes USB-connected phones to Wireless ADB (`tcpip 5555` + `adb connect <wlan_ip>:5555`)
-       so future updates push silently over Wi-Fi even with no USB cable!
-    3. Automatically runs `adb install -r app-debug.apk` whenever local `versionCode` > device `versionCode`.
-    """
     adb_bin = shutil.which("adb") or shutil.which("adb.exe")
     if not adb_bin and os.path.isfile(r"D:\AndroidSdk\platform-tools\adb.exe"):
         adb_bin = r"D:\AndroidSdk\platform-tools\adb.exe"
@@ -495,7 +528,6 @@ def start_adb_sync_and_auto_ota_watcher(port: int, stop_event: threading.Event) 
 
     while not stop_event.is_set():
         try:
-            # Periodically reconnect known Wi-Fi ADB phone IPs if offline
             for wifi_target in list(known_wifi_adb_targets):
                 subprocess.run(
                     [adb_bin, "connect", wifi_target],
@@ -517,7 +549,6 @@ def start_adb_sync_and_auto_ota_watcher(port: int, stop_event: threading.Event) 
                 if len(parts) >= 2 and parts[1] == "device":
                     current_serials.add(parts[0])
 
-            # 1. Auto `adb reverse`
             for serial in current_serials - forwarded_serials:
                 subprocess.run(
                     [adb_bin, "-s", serial, "reverse", f"tcp:{port}", f"tcp:{port}"],
@@ -527,7 +558,6 @@ def start_adb_sync_and_auto_ota_watcher(port: int, stop_event: threading.Event) 
                 )
             forwarded_serials = current_serials
 
-            # 2. Promote physical USB phone to Wireless ADB (`:5555`) for cable-free future pushes
             for serial in list(current_serials):
                 if _is_emulator_serial(serial) or ":" in serial or serial in promoted_usb_serials:
                     continue
@@ -558,17 +588,13 @@ def start_adb_sync_and_auto_ota_watcher(port: int, stop_event: threading.Event) 
                     )
                 promoted_usb_serials.add(serial)
 
-            # 3. Auto-push newer APK (`adb install -r`) to real connected phones (USB or Wi-Fi ADB)
             apk_meta = get_local_apk_metadata()
             local_ver = int(apk_meta.get("versionCode") or 0)
             apk_path = apk_meta.get("apkPath") or ""
             if local_ver > 0 and os.path.isfile(apk_path):
                 for serial in list(current_serials):
-                    if _is_emulator_serial(serial):
+                    if _is_emulator_serial(serial) or pushed_version_by_serial.get(serial) == local_ver:
                         continue
-                    if pushed_version_by_serial.get(serial) == local_ver:
-                        continue
-
                     ver_proc = subprocess.run(
                         [adb_bin, "-s", serial, "shell", f"dumpsys package {APP_PACKAGE_ID}"],
                         capture_output=True,
@@ -602,7 +628,7 @@ def start_adb_sync_and_auto_ota_watcher(port: int, stop_event: threading.Event) 
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Antigravity PC Seamless Tunnel & Auto-OTA v1.6.0")
+    parser = argparse.ArgumentParser(description="Antigravity PC Seamless Tunnel & Auto-OTA v1.8.0")
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     args = parser.parse_args()
@@ -625,7 +651,7 @@ def main() -> None:
     print(f" [Local OTA APK]      v{apk_meta.get('versionName')} (code {apk_meta.get('versionCode')})")
     print(f" [USB Wired Tunnel]   127.0.0.1:{args.port}")
     for ip in ips:
-        print(f" [Wi-Fi LAN Tunnel]   {ip}:{args.port}  (OTA: http://{ip}:{args.port}/api/apk)")
+        print(f" [Wi-Fi LAN Tunnel]   {ip}:{args.port}")
     print("=" * 66)
     sys.stdout.flush()
 

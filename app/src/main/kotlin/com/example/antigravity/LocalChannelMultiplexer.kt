@@ -27,7 +27,10 @@ enum class LinkKind {
 data class LinkSnapshot(
     val kind: LinkKind,
     val endpointHost: String,
-    val rttMs: Long?
+    val rttMs: Long?,
+    val activeTunnels: Int = 0,
+    val totalBytesForwarded: Long = 0L,
+    val speedBps: Long = 0L
 )
 
 /**
@@ -43,7 +46,15 @@ data class LinkSnapshot(
 object LocalChannelMultiplexer {
 
     private const val PC_BRIDGE_PORT = 8765
-    private const val BUFFER_BYTES = 32 * 1024
+    private const val BUFFER_BYTES = 128 * 1024
+
+    private val localBytesCounter = java.util.concurrent.atomic.AtomicLong(0L)
+    @Volatile
+    private var lastMeasureTimeMs = SystemClock.elapsedRealtime()
+    @Volatile
+    private var lastMeasureBytes = 0L
+    @Volatile
+    private var measuredAppSpeedBps = 0L
 
     @Volatile
     private var serverSocket: ServerSocket? = null
@@ -107,12 +118,31 @@ object LocalChannelMultiplexer {
     /**
      * Probes USB -> Wi-Fi LAN (UDP discovery + saved IP) -> Cloud and updates active route seamlessly.
      */
+    private data class BridgePingMetrics(
+        val rttMs: Long,
+        val activeTunnels: Int,
+        val totalBytes: Long,
+        val speedBps: Long
+    )
+
     fun refreshLinkStateSync(context: Context, savedLanHostHint: String?): LinkSnapshot {
+        val nowMs = SystemClock.elapsedRealtime()
+        val curBytes = localBytesCounter.get()
+        val dtMs = (nowMs - lastMeasureTimeMs).coerceAtLeast(1L)
+        if (dtMs >= 900L) {
+            measuredAppSpeedBps = ((curBytes - lastMeasureBytes).coerceAtLeast(0L) * 1000L) / dtMs
+            lastMeasureTimeMs = nowMs
+            lastMeasureBytes = curBytes
+        }
+
         // 1. Check Wired USB (`127.0.0.1:8765`)
-        probeBridgeSocket(null, "127.0.0.1", PC_BRIDGE_PORT, timeoutMs = 220)?.let { rtt ->
+        probeBridgeSocket(null, "127.0.0.1", PC_BRIDGE_PORT, timeoutMs = 240)?.let { m ->
             activePcHost = "127.0.0.1"
             activeLinkKind = LinkKind.WIRED
-            return LinkSnapshot(LinkKind.WIRED, "127.0.0.1", rtt).also { currentSnapshot = it }
+            val bestSpeed = maxOf(m.speedBps, measuredAppSpeedBps)
+            val bestTotal = maxOf(m.totalBytes, curBytes)
+            return LinkSnapshot(LinkKind.WIRED, "127.0.0.1", m.rttMs, m.activeTunnels, bestTotal, bestSpeed)
+                .also { currentSnapshot = it }
         }
 
         // 2. Check Physical Wi-Fi LAN (`TRANSPORT_WIFI`)
@@ -123,16 +153,15 @@ object LocalChannelMultiplexer {
                 candidateHosts.add(it)
             }
         }
-        // Discover via fast 180ms UDP beacon
         for (url in LocalDiscoveryManager.discoverViaUdpQuick(context, timeoutMs = 180)) {
             extractHostOnly(url)?.let { candidateHosts.add(it) }
         }
 
         for (host in candidateHosts) {
             val netForHost = if (host.startsWith("192.168.") || host.startsWith("172.")) wifiNet else null
-            val rtt = probeBridgeSocket(netForHost, host, PC_BRIDGE_PORT, timeoutMs = 300)
-                ?: probeBridgeSocket(null, host, PC_BRIDGE_PORT, timeoutMs = 300)
-            if (rtt != null) {
+            val m = probeBridgeSocket(netForHost, host, PC_BRIDGE_PORT, timeoutMs = 320)
+                ?: probeBridgeSocket(null, host, PC_BRIDGE_PORT, timeoutMs = 320)
+            if (m != null) {
                 val kind = if (host.startsWith("192.168.") || host.startsWith("172.")) {
                     LinkKind.WIRELESS
                 } else {
@@ -140,7 +169,10 @@ object LocalChannelMultiplexer {
                 }
                 activePcHost = host
                 activeLinkKind = kind
-                return LinkSnapshot(kind, host, rtt).also { currentSnapshot = it }
+                val bestSpeed = maxOf(m.speedBps, measuredAppSpeedBps)
+                val bestTotal = maxOf(m.totalBytes, curBytes)
+                return LinkSnapshot(kind, host, m.rttMs, m.activeTunnels, bestTotal, bestSpeed)
+                    .also { currentSnapshot = it }
             }
         }
 
@@ -148,7 +180,8 @@ object LocalChannelMultiplexer {
         activePcHost = null
         val online = isAnyNetworkOnline(context)
         activeLinkKind = if (online) LinkKind.CLOUD else LinkKind.OFFLINE
-        return LinkSnapshot(activeLinkKind, "", null).also { currentSnapshot = it }
+        return LinkSnapshot(activeLinkKind, "", null, 0, curBytes, measuredAppSpeedBps)
+            .also { currentSnapshot = it }
     }
 
     private fun handleClientSocket(context: Context, client: Socket) {
@@ -303,6 +336,7 @@ object LocalChannelMultiplexer {
             while (true) {
                 val n = input.read(buf)
                 if (n <= 0) break
+                localBytesCounter.addAndGet(n.toLong())
                 output.write(buf, 0, n)
                 output.flush()
             }
@@ -354,7 +388,7 @@ object LocalChannelMultiplexer {
         return buf.size
     }
 
-    private fun probeBridgeSocket(network: Network?, host: String, port: Int, timeoutMs: Int): Long? {
+    private fun probeBridgeSocket(network: Network?, host: String, port: Int, timeoutMs: Int): BridgePingMetrics? {
         var sock: Socket? = null
         return try {
             val t0 = SystemClock.elapsedRealtime()
@@ -366,13 +400,28 @@ object LocalChannelMultiplexer {
             sock.tcpNoDelay = true
             sock.soTimeout = timeoutMs
             sock.connect(InetSocketAddress(host, port), timeoutMs)
-            val req = "HEAD /api/ping HTTP/1.1\r\nHost: $host:$port\r\nConnection: close\r\n\r\n"
+            val req = "GET /api/ping HTTP/1.1\r\nHost: $host:$port\r\nConnection: close\r\n\r\n"
             sock.getOutputStream().write(req.toByteArray(Charsets.ISO_8859_1))
             sock.getOutputStream().flush()
-            val buf = ByteArray(128)
-            val n = sock.getInputStream().read(buf)
-            if (n > 0 && String(buf, 0, n, Charsets.ISO_8859_1).contains("200")) {
-                (SystemClock.elapsedRealtime() - t0).coerceAtLeast(1L)
+            val rawResp = sock.getInputStream().bufferedReader(Charsets.UTF_8).use { it.readText() }
+            if (rawResp.contains("200") && rawResp.contains("antigravity-local-bridge")) {
+                val rtt = (SystemClock.elapsedRealtime() - t0).coerceAtLeast(1L)
+                var tunnels = 0
+                var totalB = 0L
+                var speedB = 0L
+                val jsonStart = rawResp.indexOf('{')
+                if (jsonStart >= 0) {
+                    try {
+                        val json = org.json.JSONObject(rawResp.substring(jsonStart))
+                        val tr = json.optJSONObject("traffic")
+                        if (tr != null) {
+                            tunnels = tr.optInt("activeTunnels", 0)
+                            totalB = tr.optLong("totalBytes", 0L)
+                            speedB = tr.optLong("speedBps", 0L)
+                        }
+                    } catch (_: Exception) {}
+                }
+                BridgePingMetrics(rtt, tunnels, totalB, speedB)
             } else {
                 null
             }

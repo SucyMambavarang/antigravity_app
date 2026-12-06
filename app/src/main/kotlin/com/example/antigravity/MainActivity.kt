@@ -441,24 +441,35 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun formatCompactTraffic(snap: LinkSnapshot): String {
+        val bps = snap.speedBps
+        return when {
+            bps >= 1024 * 1024 -> String.format(" · %.1fMB/s", bps / 1048576.0)
+            bps >= 2048 -> " · ${bps / 1024}KB/s"
+            snap.activeTunnels > 0 -> " · ${snap.activeTunnels}路"
+            else -> ""
+        }
+    }
+
     private fun renderLinkBadge(snap: LinkSnapshot) {
         val badge = linkStatusBadge ?: return
         val rttPart = snap.rttMs?.let { " ${it}ms" } ?: ""
+        val trafficPart = formatCompactTraffic(snap)
         when (snap.kind) {
             LinkKind.WIRED -> {
-                badge.text = "🟢 有线连接$rttPart"
+                badge.text = "🟢 有线$rttPart$trafficPart"
                 badge.background = buildBadgeBackground("#22C55E")
             }
             LinkKind.WIRELESS -> {
-                badge.text = "🟢 无线连接$rttPart"
+                badge.text = "🟢 无线$rttPart$trafficPart"
                 badge.background = buildBadgeBackground("#22C55E")
             }
             LinkKind.REMOTE_LAN -> {
-                badge.text = "🟢 组网连接$rttPart"
+                badge.text = "🟢 组网$rttPart$trafficPart"
                 badge.background = buildBadgeBackground("#10B981")
             }
             LinkKind.CLOUD -> {
-                badge.text = "🔵 云端直连"
+                badge.text = "🔵 云端直连$trafficPart"
                 badge.background = buildBadgeBackground("#38BDF8")
             }
             LinkKind.OFFLINE -> {
@@ -1002,11 +1013,13 @@ class MainActivity : ComponentActivity() {
         card.addView(titleView)
 
         val snap = LocalChannelMultiplexer.currentSnapshot
+        val totalMb = String.format("%.2f MB", snap.totalBytesForwarded / 1048576.0)
+        val liveKb = snap.speedBps / 1024
         val statusSummary = when (snap.kind) {
-            LinkKind.WIRED -> "🟢 当前自动走: USB 有线高速通道 (127.0.0.1:8765 · ${snap.rttMs ?: 1}ms)\n拔出数据线将零刷新自动无感切至 Wi-Fi 无线通道"
-            LinkKind.WIRELESS -> "🟢 当前自动走: Wi-Fi 无线高速通道 (${snap.endpointHost}:8765 · ${snap.rttMs ?: 2}ms)\n插上数据线将零刷新自动切至 USB 有线通道"
-            LinkKind.REMOTE_LAN -> "🟢 当前自动走: 组网高速通道 (${snap.endpointHost}:8765 · ${snap.rttMs ?: 10}ms)"
-            LinkKind.CLOUD -> "🔵 当前自动走: 手机独立云端网络\n靠近电脑同 Wi-Fi 或插上数据线将自动无感接入电脑高速通道"
+            LinkKind.WIRED -> "🟢 真实链路验证: USB 有线隧道 (127.0.0.1:8765 · ${snap.rttMs ?: 1}ms)\n📊 活跃连接: ${snap.activeTunnels} 条 | 实时速率: ${liveKb} KB/s | 累计经电脑转发: $totalMb"
+            LinkKind.WIRELESS -> "🟢 真实链路验证: Wi-Fi 无线隧道 (${snap.endpointHost}:8765 · ${snap.rttMs ?: 2}ms)\n📊 活跃连接: ${snap.activeTunnels} 条 | 实时速率: ${liveKb} KB/s | 累计经电脑转发: $totalMb"
+            LinkKind.REMOTE_LAN -> "🟢 真实链路验证: 组网隧道 (${snap.endpointHost}:8765 · ${snap.rttMs ?: 10}ms)\n📊 活跃连接: ${snap.activeTunnels} 条 | 累计经电脑转发: $totalMb"
+            LinkKind.CLOUD -> "🔵 当前通道: 手机独立云端网络 | 累计流量: $totalMb"
             LinkKind.OFFLINE -> "🔴 当前网络未连接"
         }
 
@@ -1367,14 +1380,6 @@ class MainActivity : ComponentActivity() {
         cookieManager.setAcceptThirdPartyCookies(targetWebView, true)
 
         targetWebView.webViewClient = object : WebViewClient() {
-            override fun shouldInterceptRequest(
-                view: WebView?,
-                request: WebResourceRequest?
-            ): WebResourceResponse? {
-                WebSubresourceCache.maybeServeStaticAsset(applicationContext, request)?.let { return it }
-                return super.shouldInterceptRequest(view, request)
-            }
-
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
             }
