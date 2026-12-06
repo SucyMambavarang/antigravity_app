@@ -28,16 +28,20 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-BRIDGE_VERSION = "1.8.0"
+BRIDGE_VERSION = "1.9.0"
 DEFAULT_PORT = 8765
 DISCOVERY_UDP_PORT = 8766
 SPLICE_BUFFER_SIZE = 262144  # 256 KB zero-bottleneck chunk size
 APP_PACKAGE_ID = "com.google.antigravity.mobile"
+INITIAL_TAIL_BYTES = 180 * 1024
+OLDER_CHUNK_BYTES = 220 * 1024
 
 _CACHED_UPSTREAM_PROXY: Tuple[float, Optional[Tuple[str, int]]] = (0.0, None)
 _PROXY_LOCK = threading.Lock()
 _APK_META_CACHE: Tuple[float, Dict[str, Any]] = (0.0, {})
 _APK_META_LOCK = threading.Lock()
+_CONV_SUMMARY_CACHE: Dict[str, Tuple[int, int, Dict[str, Any]]] = {}
+_CONV_CACHE_LOCK = threading.Lock()
 
 # Live tunnel telemetry counters
 _STATS_LOCK = threading.Lock()
@@ -237,13 +241,13 @@ def _pump_one_way(src: socket.socket, dst: socket.socket) -> None:
 
 
 def splice_full_duplex(sock_a: socket.socket, sock_b: socket.socket) -> None:
-    """True full-duplex OS-threaded socket splice without Python `select()` bottleneck."""
+    """True full-duplex OS-threaded socket splice; waits for BOTH directions to finish cleanly."""
     _change_active_tunnels(1)
     try:
         t = threading.Thread(target=_pump_one_way, args=(sock_a, sock_b), daemon=True)
         t.start()
         _pump_one_way(sock_b, sock_a)
-        t.join(timeout=2.0)
+        t.join()
     finally:
         _change_active_tunnels(-1)
         for s in (sock_a, sock_b):
@@ -251,6 +255,211 @@ def splice_full_duplex(sock_a: socket.socket, sock_b: socket.socket) -> None:
                 s.close()
             except OSError:
                 pass
+
+
+def _get_brain_dir() -> Path:
+    return Path.home() / ".gemini" / "antigravity" / "brain"
+
+
+def _extract_clean_user_text(content: str) -> str:
+    if "<USER_REQUEST>" in content:
+        return content.split("<USER_REQUEST>", 1)[1].split("</USER_REQUEST>", 1)[0].strip()
+    if content.startswith("<SYSTEM_MESSAGE>"):
+        return ""
+    return content.strip()
+
+
+def _summarize_transcript_fast(conv_id: str, transcript_path: str, mtime_ns: int, size_bytes: int) -> Dict[str, Any]:
+    title = conv_id[:8]
+    snippet = ""
+    try:
+        with open(transcript_path, "rb") as f:
+            head_bytes = f.read(16384)
+            for raw_line in head_bytes.splitlines():
+                try:
+                    obj = json.loads(raw_line.decode("utf-8", errors="replace"))
+                    if obj.get("type") == "USER_INPUT":
+                        txt = _extract_clean_user_text(obj.get("content") or "")
+                        if txt:
+                            first = txt.splitlines()[0].strip()
+                            if first:
+                                title = first[:56]
+                                snippet = first[:84]
+                                break
+                except Exception:
+                    continue
+
+            if size_bytes > 16384:
+                f.seek(max(0, size_bytes - 24576))
+                tail_lines = f.read(24576).splitlines()[1:]
+            else:
+                tail_lines = head_bytes.splitlines()
+
+            for raw_line in reversed(tail_lines):
+                try:
+                    obj = json.loads(raw_line.decode("utf-8", errors="replace"))
+                    stype = obj.get("type", "")
+                    if stype == "PLANNER_RESPONSE":
+                        txt = (obj.get("content") or "").strip()
+                        if txt:
+                            snippet = txt.splitlines()[0].strip()[:84]
+                            break
+                    elif stype == "USER_INPUT":
+                        txt = _extract_clean_user_text(obj.get("content") or "")
+                        if txt:
+                            snippet = txt.splitlines()[0].strip()[:84]
+                            break
+                except Exception:
+                    continue
+    except Exception:
+        pass
+
+    return {
+        "id": conv_id,
+        "title": title,
+        "snippet": snippet,
+        "updatedAt": int(mtime_ns // 1_000_000),
+        "sizeKB": max(1, round(size_bytes / 1024)),
+    }
+
+
+def list_conversations_fast(limit: int = 50) -> Dict[str, Any]:
+    t0 = time.perf_counter()
+    brain_dir = str(_get_brain_dir())
+    if not os.path.isdir(brain_dir):
+        return {"ok": True, "loadMs": 0, "items": []}
+
+    stat_entries: List[Tuple[int, int, str, str]] = []
+    try:
+        with os.scandir(brain_dir) as it:
+            for entry in it:
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+                t_path = os.path.join(entry.path, ".system_generated", "logs", "transcript.jsonl")
+                try:
+                    st = os.stat(t_path)
+                    if st.st_size > 0:
+                        stat_entries.append((st.st_mtime_ns, st.st_size, entry.name, t_path))
+                except OSError:
+                    continue
+    except OSError:
+        pass
+
+    stat_entries.sort(key=lambda x: x[0], reverse=True)
+    results: List[Dict[str, Any]] = []
+    with _CONV_CACHE_LOCK:
+        for mtime_ns, size_bytes, cid, t_path in stat_entries[:limit]:
+            cached = _CONV_SUMMARY_CACHE.get(cid)
+            if cached and cached[0] == mtime_ns and cached[1] == size_bytes:
+                results.append(cached[2])
+            else:
+                summary = _summarize_transcript_fast(cid, t_path, mtime_ns, size_bytes)
+                _CONV_SUMMARY_CACHE[cid] = (mtime_ns, size_bytes, summary)
+                results.append(summary)
+
+    return {
+        "ok": True,
+        "loadMs": round((time.perf_counter() - t0) * 1000, 1),
+        "totalConversations": len(stat_entries),
+        "items": results,
+    }
+
+
+def _parse_jsonl_chunk(raw_chunk: bytes, drop_first_partial: bool) -> List[Dict[str, Any]]:
+    lines = raw_chunk.splitlines()
+    if drop_first_partial and lines:
+        lines = lines[1:]
+    steps: List[Dict[str, Any]] = []
+    for raw in lines:
+        if not raw:
+            continue
+        try:
+            obj = json.loads(raw.decode("utf-8", errors="replace"))
+            stype = obj.get("type", "")
+            if stype not in ("USER_INPUT", "PLANNER_RESPONSE"):
+                continue
+            content = (obj.get("content") or "").strip()
+            if stype == "USER_INPUT":
+                content = _extract_clean_user_text(content)
+                if not content:
+                    continue
+            tools = [tc.get("name", "") for tc in (obj.get("tool_calls") or []) if isinstance(tc, dict) and tc.get("name")]
+            if not content and not tools:
+                continue
+            steps.append({
+                "type": stype,
+                "content": content,
+                "tools": tools,
+                "createdAt": obj.get("created_at", ""),
+            })
+        except Exception:
+            continue
+    return steps
+
+
+def read_conversation_window(conv_id: str, since_byte: Optional[int] = None, before_byte: Optional[int] = None) -> Dict[str, Any]:
+    t0 = time.perf_counter()
+    safe_id = os.path.basename(conv_id.strip())
+    transcript = _get_brain_dir() / safe_id / ".system_generated" / "logs" / "transcript.jsonl"
+    if not transcript.is_file():
+        return {"ok": False, "id": safe_id, "nextByte": 0, "olderEndByte": 0, "hasOlder": False, "steps": []}
+
+    file_size = transcript.stat().st_size
+    if since_byte is not None:
+        if since_byte >= file_size:
+            return {"ok": True, "id": safe_id, "nextByte": file_size, "hasOlder": False, "loadMs": 0.1, "steps": []}
+        read_start = max(0, since_byte)
+        with transcript.open("rb") as f:
+            f.seek(read_start)
+            chunk = f.read(file_size - read_start)
+        return {
+            "ok": True,
+            "id": safe_id,
+            "nextByte": file_size,
+            "hasOlder": False,
+            "loadMs": round((time.perf_counter() - t0) * 1000, 1),
+            "steps": _parse_jsonl_chunk(chunk, drop_first_partial=False),
+        }
+
+    if before_byte is not None and before_byte > 0:
+        end_pos = min(before_byte, file_size)
+        start_pos = max(0, end_pos - OLDER_CHUNK_BYTES)
+        with transcript.open("rb") as f:
+            f.seek(start_pos)
+            chunk = f.read(end_pos - start_pos)
+        return {
+            "ok": True,
+            "id": safe_id,
+            "nextByte": file_size,
+            "olderEndByte": start_pos,
+            "hasOlder": start_pos > 0,
+            "loadMs": round((time.perf_counter() - t0) * 1000, 1),
+            "steps": _parse_jsonl_chunk(chunk, drop_first_partial=(start_pos > 0)),
+        }
+
+    start_pos = max(0, file_size - INITIAL_TAIL_BYTES)
+    with transcript.open("rb") as f:
+        f.seek(start_pos)
+        chunk = f.read(file_size - start_pos)
+    steps = _parse_jsonl_chunk(chunk, drop_first_partial=(start_pos > 0))
+    if not steps and start_pos > 0:
+        wider_start = max(0, file_size - 768 * 1024)
+        with transcript.open("rb") as f:
+            f.seek(wider_start)
+            chunk = f.read(file_size - wider_start)
+        steps = _parse_jsonl_chunk(chunk, drop_first_partial=(wider_start > 0))
+        start_pos = wider_start
+
+    return {
+        "ok": True,
+        "id": safe_id,
+        "fileSizeKB": max(1, round(file_size / 1024)),
+        "nextByte": file_size,
+        "olderEndByte": start_pos,
+        "hasOlder": start_pos > 0,
+        "loadMs": round((time.perf_counter() - t0) * 1000, 1),
+        "steps": steps,
+    }
 
 
 class ThreadedTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
@@ -309,8 +518,23 @@ class TunnelTCPHandler(socketserver.BaseRequestHandler):
             slash_pos = target.find("/", 7)
             if slash_pos != -1:
                 just_path = target[slash_pos:]
-                if just_path.startswith(("/api/ping", "/api/update", "/api/apk")):
+                if just_path.startswith(("/api/ping", "/api/update", "/api/apk", "/api/conversations", "/api/conversation/")):
                     local_path = just_path
+
+        # 0. O(1) Direct Local Conversation Records API (`GET /api/conversations` & `GET /api/conversation/<id>`)
+        if method in ("GET", "HEAD") and local_path.startswith("/api/conversations"):
+            self._send_json_response(method, list_conversations_fast())
+            return
+
+        if method in ("GET", "HEAD") and local_path.startswith("/api/conversation/"):
+            import urllib.parse
+            parsed_u = urllib.parse.urlparse(local_path)
+            conv_id = urllib.parse.unquote(parsed_u.path.split("/api/conversation/", 1)[1])
+            qs = urllib.parse.parse_qs(parsed_u.query)
+            sb = int(qs["sinceByte"][0]) if "sinceByte" in qs else None
+            bb = int(qs["beforeByte"][0]) if "beforeByte" in qs else None
+            self._send_json_response(method, read_conversation_window(conv_id, since_byte=sb, before_byte=bb))
+            return
 
         # 1. Health, Live Traffic Proof & Version Ping (`GET /api/ping` or `/api/update`)
         if method in ("GET", "HEAD") and (

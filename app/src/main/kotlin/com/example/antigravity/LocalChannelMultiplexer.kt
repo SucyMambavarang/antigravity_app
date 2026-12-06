@@ -73,6 +73,9 @@ object LocalChannelMultiplexer {
     @Volatile
     private var activeLinkKind: LinkKind = LinkKind.CLOUD
 
+    @Volatile
+    private var consecutiveLocalMisses: Int = 0
+
     private val acceptExecutor = Executors.newSingleThreadExecutor()
     private val workerPool = Executors.newCachedThreadPool()
 
@@ -136,7 +139,8 @@ object LocalChannelMultiplexer {
         }
 
         // 1. Check Wired USB (`127.0.0.1:8765`)
-        probeBridgeSocket(null, "127.0.0.1", PC_BRIDGE_PORT, timeoutMs = 240)?.let { m ->
+        probeBridgeSocket(null, "127.0.0.1", PC_BRIDGE_PORT, timeoutMs = 450)?.let { m ->
+            consecutiveLocalMisses = 0
             activePcHost = "127.0.0.1"
             activeLinkKind = LinkKind.WIRED
             val bestSpeed = maxOf(m.speedBps, measuredAppSpeedBps)
@@ -145,23 +149,50 @@ object LocalChannelMultiplexer {
                 .also { currentSnapshot = it }
         }
 
-        // 2. Check Physical Wi-Fi LAN (`TRANSPORT_WIFI`)
+        // 2. Fast-path: if already bound to a Wi-Fi / LAN PC host, probe it directly with 1200ms timeout
+        //    and require 3 consecutive misses before dropping (eliminates Wi-Fi jitter flickering!)
+        val currentHost = activePcHost
         val wifiNet = findPhysicalWifiNetwork(context)
+        if (!currentHost.isNullOrBlank() && currentHost != "127.0.0.1") {
+            val netForHost = if (currentHost.startsWith("192.168.") || currentHost.startsWith("172.")) wifiNet else null
+            val m = probeBridgeSocket(netForHost, currentHost, PC_BRIDGE_PORT, timeoutMs = 1200)
+                ?: probeBridgeSocket(null, currentHost, PC_BRIDGE_PORT, timeoutMs = 1200)
+            if (m != null) {
+                consecutiveLocalMisses = 0
+                val kind = if (currentHost.startsWith("192.168.") || currentHost.startsWith("172.")) {
+                    LinkKind.WIRELESS
+                } else {
+                    LinkKind.REMOTE_LAN
+                }
+                activeLinkKind = kind
+                val bestSpeed = maxOf(m.speedBps, measuredAppSpeedBps)
+                val bestTotal = maxOf(m.totalBytes, curBytes)
+                return LinkSnapshot(kind, currentHost, m.rttMs, m.activeTunnels, bestTotal, bestSpeed)
+                    .also { currentSnapshot = it }
+            }
+            consecutiveLocalMisses++
+            if (consecutiveLocalMisses < 3) {
+                return currentSnapshot
+            }
+        }
+
+        // 3. Full discovery (only when not currently locked onto a live LAN host)
         val candidateHosts = LinkedHashSet<String>()
         savedLanHostHint?.let { hint ->
             extractHostOnly(hint)?.takeIf { it != "127.0.0.1" && it != "localhost" }?.let {
                 candidateHosts.add(it)
             }
         }
-        for (url in LocalDiscoveryManager.discoverViaUdpQuick(context, timeoutMs = 180)) {
+        for (url in LocalDiscoveryManager.discoverViaUdpQuick(context, timeoutMs = 220)) {
             extractHostOnly(url)?.let { candidateHosts.add(it) }
         }
 
         for (host in candidateHosts) {
             val netForHost = if (host.startsWith("192.168.") || host.startsWith("172.")) wifiNet else null
-            val m = probeBridgeSocket(netForHost, host, PC_BRIDGE_PORT, timeoutMs = 320)
-                ?: probeBridgeSocket(null, host, PC_BRIDGE_PORT, timeoutMs = 320)
+            val m = probeBridgeSocket(netForHost, host, PC_BRIDGE_PORT, timeoutMs = 1000)
+                ?: probeBridgeSocket(null, host, PC_BRIDGE_PORT, timeoutMs = 1000)
             if (m != null) {
+                consecutiveLocalMisses = 0
                 val kind = if (host.startsWith("192.168.") || host.startsWith("172.")) {
                     LinkKind.WIRELESS
                 } else {
@@ -176,8 +207,9 @@ object LocalChannelMultiplexer {
             }
         }
 
-        // 3. Fallback to phone's own Cloud network
+        // 4. Fallback to phone's own Cloud network
         activePcHost = null
+        consecutiveLocalMisses = 0
         val online = isAnyNetworkOnline(context)
         activeLinkKind = if (online) LinkKind.CLOUD else LinkKind.OFFLINE
         return LinkSnapshot(activeLinkKind, "", null, 0, curBytes, measuredAppSpeedBps)
@@ -221,14 +253,14 @@ object LocalChannelMultiplexer {
 
         // 1. Try current active PC host
         if (host != null && (kind == LinkKind.WIRED || kind == LinkKind.WIRELESS || kind == LinkKind.REMOTE_LAN)) {
-            openRawBridgeSocket(context, host, PC_BRIDGE_PORT, timeoutMs = 350)?.let { return it }
+            openRawBridgeSocket(context, host, PC_BRIDGE_PORT, timeoutMs = 1500)?.let { return it }
         }
 
         // 2. If USB cable was just unplugged mid-session, immediately try saved/Wi-Fi LAN without dropping!
         val prefs = context.getSharedPreferences("antigravity_prefs", Context.MODE_PRIVATE)
         val savedHost = extractHostOnly(prefs.getString("local_bridge_target_url", "http://192.168.8.101:8765"))
         if (!savedHost.isNullOrBlank() && savedHost != host && savedHost != "127.0.0.1") {
-            openRawBridgeSocket(context, savedHost, PC_BRIDGE_PORT, timeoutMs = 350)?.let { sock ->
+            openRawBridgeSocket(context, savedHost, PC_BRIDGE_PORT, timeoutMs = 1500)?.let { sock ->
                 activePcHost = savedHost
                 activeLinkKind = if (savedHost.startsWith("192.168.")) LinkKind.WIRELESS else LinkKind.REMOTE_LAN
                 currentSnapshot = LinkSnapshot(activeLinkKind, savedHost, 3L)
@@ -322,13 +354,24 @@ object LocalChannelMultiplexer {
     }
 
     private fun spliceBidirectional(sockA: Socket, sockB: Socket) {
+        val latch = java.util.concurrent.CountDownLatch(1)
         workerPool.execute {
-            pumpStream(sockA, sockB)
+            try {
+                pumpStreamHalfClose(sockA, sockB)
+            } finally {
+                latch.countDown()
+            }
         }
-        pumpStream(sockB, sockA)
+        try {
+            pumpStreamHalfClose(sockB, sockA)
+            latch.await()
+        } finally {
+            try { sockA.close() } catch (_: Exception) {}
+            try { sockB.close() } catch (_: Exception) {}
+        }
     }
 
-    private fun pumpStream(src: Socket, dst: Socket) {
+    private fun pumpStreamHalfClose(src: Socket, dst: Socket) {
         try {
             val input = src.getInputStream()
             val output = dst.getOutputStream()
@@ -344,12 +387,6 @@ object LocalChannelMultiplexer {
         } finally {
             try {
                 dst.shutdownOutput()
-            } catch (_: Exception) {}
-            try {
-                src.close()
-            } catch (_: Exception) {}
-            try {
-                dst.close()
             } catch (_: Exception) {}
         }
     }

@@ -1032,7 +1032,7 @@ class MainActivity : ComponentActivity() {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(8); bottomMargin = dp(10) }
+            ).apply { topMargin = dp(8); bottomMargin = dp(8) }
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#0B1120"))
                 cornerRadius = 10 * density
@@ -1040,6 +1040,29 @@ class MainActivity : ComponentActivity() {
             }
         }
         card.addView(statusCard)
+
+        if (snap.kind == LinkKind.WIRED || snap.kind == LinkKind.WIRELESS || snap.kind == LinkKind.REMOTE_LAN) {
+            card.addView(TextView(context).apply {
+                text = "⚡ 15ms 秒看本机全部对话记录 (不绕美国谷歌)"
+                textSize = 13f
+                setTypeface(typeface, Typeface.BOLD)
+                gravity = Gravity.CENTER
+                setTextColor(Color.parseColor("#052E16"))
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(10) }
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#4ADE80"))
+                    cornerRadius = 9 * density
+                }
+                setOnClickListener {
+                    dialog.dismiss()
+                    LocalRecordsDialog.show(this@MainActivity)
+                }
+            })
+        }
 
         val pcHostLabel = TextView(context).apply {
             text = "电脑端无线 IP（同 Wi-Fi 下支持 UDP 自动发现，也可手动指定）"
