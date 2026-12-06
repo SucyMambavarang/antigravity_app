@@ -49,18 +49,20 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
 
 class MainActivity : ComponentActivity() {
 
     companion object {
         private const val PREFS_NAME = "antigravity_prefs"
-        // Preserved untouched across upgrades so Google login/account portal URL never resets
+        // Strictly preserved across upgrades so Google Cloud login state & account URL never reset
         private const val KEY_SESSION_URL = "session_target_url"
         private const val KEY_LAST_ACTIVE_URL = "session_last_active_url"
         private const val KEY_LOCAL_URL = "local_bridge_target_url"
         private const val KEY_CONNECTION_MODE = "connection_routing_mode"
         private const val KEY_KEEPALIVE_ENABLED = "keepalive_forever_enabled"
         private const val KEY_FAST_IMAGE_UPLOAD = "fast_image_upload_enabled"
+        private const val KEY_SHOW_HUD_PILL = "show_channel_hud_pill"
         private const val KEY_BATTERY_PROMPT_SHOWN = "battery_whitelist_prompted"
 
         const val MODE_CLOUD = "CLOUD"
@@ -68,11 +70,12 @@ class MainActivity : ComponentActivity() {
         const val MODE_LOCAL = "LOCAL"
 
         private const val DEFAULT_TEMPLATE_URL = "https://antigravity.google.com"
-        private const val DEFAULT_LOCAL_URL = "http://127.0.0.1:8765"
+        private const val DEFAULT_LOCAL_URL = "http://192.168.8.101:8765"
         private const val SPLASH_FALLBACK_TIMEOUT_MS = 3500L
         private const val SPLASH_FADE_DURATION_MS = 260L
         private const val DOUBLE_BACK_EXIT_WINDOW_MS = 2000L
         private const val BACK_DEBOUNCE_MS = 120L
+        private const val HUD_POLL_INTERVAL_MS = 6500L
 
         private const val CHROME_UA =
             "Mozilla/5.0 (Linux; Android 15; Pixel 9 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.6998.135 Mobile Safari/537.36"
@@ -80,6 +83,7 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var rootContainer: FrameLayout
     private lateinit var webView: PersistentWebView
+    private var channelHudPill: TextView? = null
     private var splashOverlay: FrameLayout? = null
     private var customFullscreenView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
@@ -95,11 +99,21 @@ class MainActivity : ComponentActivity() {
     private var exitHintToast: Toast? = null
     private var activeConfigDialog: Dialog? = null
 
+    @Volatile
+    private var latestDetectedLocalBridge: DiscoveredEndpoint? = null
+
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallbackRegistered = false
 
     private val splashTimeoutRunnable = Runnable {
         dismissSplashOverlay()
+    }
+
+    private val hudRefreshRunnable = object : Runnable {
+        override fun run() {
+            refreshChannelHudTelemetry()
+            mainHandler.postDelayed(this, HUD_POLL_INTERVAL_MS)
+        }
     }
 
     private var fileUploadCallback: ValueCallback<Array<Uri>>? = null
@@ -180,6 +194,7 @@ class MainActivity : ComponentActivity() {
                 try {
                     webView.setNetworkAvailable(true)
                     warmUpActiveConnection()
+                    refreshChannelHudTelemetry()
                 } catch (_: Exception) {}
             }
         }
@@ -222,6 +237,11 @@ class MainActivity : ComponentActivity() {
         webView = createConfiguredWebView(adaptiveBgColor)
         rootContainer.addView(webView)
 
+        val hud = createDraggableChannelHud()
+        channelHudPill = hud
+        rootContainer.addView(hud)
+        updateHudVisibility()
+
         val overlay = createSplashOverlay(isDark, adaptiveBgColor)
         splashOverlay = overlay
         rootContainer.addView(overlay)
@@ -243,6 +263,7 @@ class MainActivity : ComponentActivity() {
         ensureKeepAliveServiceStarted()
 
         mainHandler.postDelayed(splashTimeoutRunnable, SPLASH_FALLBACK_TIMEOUT_MS)
+        mainHandler.postDelayed(hudRefreshRunnable, 1200L)
 
         if (savedInstanceState != null) {
             val restored = webView.restoreState(savedInstanceState)
@@ -255,38 +276,211 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
-     * Routes connection according to selected mode (`CLOUD`, `AUTO`, `LOCAL`) while keeping
-     * cloud cookies & session URL 100% isolated and preserved across mode switches and upgrades.
+     * Draggable floating mini capsule showing the exact active communication street ("通讯街道"),
+     * live RTT latency, and instant 1-tap access to switch between Local Direct (<2ms) and Cloud.
      */
+    @SuppressLint("ClickableViewAccessibility")
+    private fun createDraggableChannelHud(): TextView {
+        val density = resources.displayMetrics.density
+        val pill = TextView(this).apply {
+            text = "🧭 检测通讯街道中..."
+            textSize = 11f
+            setTextColor(Color.parseColor("#F8FAFC"))
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            elevation = dp(8).toFloat()
+            background = buildHudPillBackground("#38BDF8")
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.END
+            ).apply {
+                topMargin = dp(38)
+                marginEnd = dp(10)
+            }
+        }
+
+        var downRawX = 0f
+        var downRawY = 0f
+        var startTransX = 0f
+        var startTransY = 0f
+        var dragging = false
+        val touchSlop = dp(8)
+
+        pill.setOnTouchListener { v, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downRawX = event.rawX
+                    downRawY = event.rawY
+                    startTransX = v.translationX
+                    startTransY = v.translationY
+                    dragging = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.rawX - downRawX
+                    val dy = event.rawY - downRawY
+                    if (!dragging && (abs(dx) > touchSlop || abs(dy) > touchSlop)) {
+                        dragging = true
+                    }
+                    if (dragging) {
+                        v.translationX = startTransX + dx
+                        v.translationY = startTransY + dy
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (!dragging) {
+                        showSessionConfigDialog(isFirstLaunch = false)
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+
+        return pill
+    }
+
+    private fun buildHudPillBackground(strokeHex: String): GradientDrawable {
+        val density = resources.displayMetrics.density
+        return GradientDrawable().apply {
+            setColor(Color.parseColor("#D90F172A"))
+            cornerRadius = 999 * density
+            setStroke((1.2f * density).toInt().coerceAtLeast(1), Color.parseColor(strokeHex))
+        }
+    }
+
+    private fun updateHudVisibility() {
+        channelHudPill?.visibility = if (isHudPillEnabled()) View.VISIBLE else View.GONE
+    }
+
+    private fun refreshChannelHudTelemetry() {
+        if (!::webView.isInitialized) return
+        val currentUrl = webView.url?.takeIf { it.startsWith("http") }
+            ?: (if (getConnectionMode() == MODE_LOCAL) getSavedLocalUrl() else (getSavedSessionUrl() ?: DEFAULT_TEMPLATE_URL))
+
+        val savedLocal = getSavedLocalUrl()
+        val appCtx = applicationContext
+
+        ioExecutor.execute {
+            val activeRtt = measureUrlHeadRttSync(currentUrl)
+            val localProbe = LocalDiscoveryManager.probePreferredLocalUrl(appCtx, savedLocal)
+            latestDetectedLocalBridge = localProbe
+
+            mainHandler.post {
+                val pill = channelHudPill ?: return@post
+                val host = try { URL(currentUrl).host.lowercase() } catch (_: Exception) { "" }
+                val isCurrentlyLocal = LocalDiscoveryManager.isPrivateOrLocalHost(host)
+
+                if (isCurrentlyLocal) {
+                    val tag = when {
+                        host == "127.0.0.1" || host == "localhost" -> "🔌 USB直连街道"
+                        host.startsWith("192.168.") -> "🖥️ 局域网街道 ($host)"
+                        else -> "🛡️ 组网街道 ($host)"
+                    }
+                    if (activeRtt != null) {
+                        pill.text = "🟢 $tag · ${activeRtt}ms"
+                        pill.background = buildHudPillBackground("#22C55E")
+                    } else {
+                        pill.text = "🔴 $tag · 未连通(点此切换)"
+                        pill.background = buildHudPillBackground("#EF4444")
+                    }
+                } else {
+                    val rttText = if (activeRtt != null) "${activeRtt}ms" else "测速中"
+                    when {
+                        localProbe != null && !localProbe.blockedByVpnTun -> {
+                            pill.text = "🔵 ☁️ 云端外网 $rttText | ⚡本地已通(点我秒切)"
+                            pill.background = buildHudPillBackground("#FACC15")
+                        }
+                        localProbe != null && localProbe.blockedByVpnTun -> {
+                            pill.text = "🟡 ☁️ 云端 $rttText | ⚠️梯子拦截了局域网"
+                            pill.background = buildHudPillBackground("#F59E0B")
+                        }
+                        else -> {
+                            pill.text = "🔵 ☁️ 云端外网街道 · $rttText"
+                            pill.background = buildHudPillBackground("#38BDF8")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun measureUrlHeadRttSync(targetUrl: String): Long? {
+        var conn: HttpURLConnection? = null
+        return try {
+            val parsed = URL(targetUrl)
+            val port = if (parsed.port != -1) parsed.port else parsed.defaultPort
+            val probeUrl = URL(parsed.protocol, parsed.host, port, "/favicon.ico")
+            val isLocal = LocalDiscoveryManager.isPrivateOrLocalHost(parsed.host)
+            val t0 = SystemClock.elapsedRealtime()
+            conn = ((if (isLocal) probeUrl.openConnection(java.net.Proxy.NO_PROXY) else probeUrl.openConnection())
+                as HttpURLConnection).apply {
+                requestMethod = "HEAD"
+                connectTimeout = if (isLocal) 800 else 3500
+                readTimeout = if (isLocal) 800 else 3500
+                instanceFollowRedirects = false
+                useCaches = false
+                setRequestProperty("User-Agent", CHROME_UA)
+            }
+            conn.responseCode
+            (SystemClock.elapsedRealtime() - t0).coerceAtLeast(1L)
+        } catch (_: Exception) {
+            null
+        } finally {
+            try {
+                conn?.disconnect()
+            } catch (_: Exception) {}
+        }
+    }
+
     private fun routeAndLoadByMode(allowFirstLaunchDialog: Boolean) {
         when (getConnectionMode()) {
             MODE_LOCAL -> {
                 val localTarget = getSavedLocalUrl()
+                val appCtx = applicationContext
                 ioExecutor.execute {
-                    val usbOrSaved = LocalDiscoveryManager.probePreferredLocalUrl(localTarget)
-                    val chosen = usbOrSaved?.url ?: localTarget
+                    val usbOrSaved = LocalDiscoveryManager.probePreferredLocalUrl(appCtx, localTarget)
+                    val chosen = if (usbOrSaved != null && !usbOrSaved.blockedByVpnTun) {
+                        saveLocalUrl(usbOrSaved.url)
+                        usbOrSaved.url
+                    } else {
+                        localTarget
+                    }
                     mainHandler.post {
                         webView.loadUrl(chosen)
+                        refreshChannelHudTelemetry()
                     }
                 }
             }
             MODE_AUTO -> {
                 val localTarget = getSavedLocalUrl()
                 val cloudFallback = getSavedSessionUrl() ?: DEFAULT_TEMPLATE_URL
+                val appCtx = applicationContext
                 ioExecutor.execute {
-                    val hit = LocalDiscoveryManager.probePreferredLocalUrl(localTarget)
+                    val hit = LocalDiscoveryManager.probePreferredLocalUrl(appCtx, localTarget)
                     mainHandler.post {
-                        if (hit != null) {
+                        if (hit != null && !hit.blockedByVpnTun) {
+                            saveLocalUrl(hit.url)
                             Toast.makeText(
                                 this@MainActivity,
-                                "⚡ 已自动走本地直连: ${hit.label}",
+                                "🟢 已走本地极速街道: ${hit.label}",
                                 Toast.LENGTH_SHORT
                             ).show()
                             webView.loadUrl(hit.url)
                         } else {
+                            if (hit?.blockedByVpnTun == true) {
+                                Toast.makeText(
+                                    this@MainActivity,
+                                    "⚠️ 检测到本机在线但被手机梯子全局代理拦截，已暂走云端（请在代理开启绕过局域网）",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
                             saveSessionUrl(cloudFallback)
                             webView.loadUrl(cloudFallback)
                         }
+                        refreshChannelHudTelemetry()
                     }
                 }
             }
@@ -294,12 +488,14 @@ class MainActivity : ComponentActivity() {
                 val savedCloudUrl = getSavedSessionUrl()
                 if (!savedCloudUrl.isNullOrBlank()) {
                     webView.loadUrl(savedCloudUrl)
+                    refreshChannelHudTelemetry()
                 } else if (allowFirstLaunchDialog) {
                     dismissSplashOverlay(immediate = true)
                     showSessionConfigDialog(isFirstLaunch = true)
                 } else {
                     saveSessionUrl(DEFAULT_TEMPLATE_URL)
                     webView.loadUrl(DEFAULT_TEMPLATE_URL)
+                    refreshChannelHudTelemetry()
                 }
             }
         }
@@ -765,6 +961,17 @@ class MainActivity : ComponentActivity() {
         prefs.edit().putBoolean(KEY_FAST_IMAGE_UPLOAD, enabled).apply()
     }
 
+    private fun isHudPillEnabled(): Boolean {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_SHOW_HUD_PILL, true)
+    }
+
+    private fun setHudPillEnabled(enabled: Boolean) {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putBoolean(KEY_SHOW_HUD_PILL, enabled).apply()
+        updateHudVisibility()
+    }
+
     private fun persistNavigatedUrl(currentUrl: String?) {
         val url = currentUrl ?: return
         if (!url.startsWith("http://") && !url.startsWith("https://")) return
@@ -774,7 +981,6 @@ class MainActivity : ComponentActivity() {
 
         saveLastActiveUrl(url)
 
-        // Only update KEY_SESSION_URL when navigating inside Google Cloud portal so Local mode never overwrites Cloud URL
         if (url.startsWith("https://antigravity.google.com")) {
             val baseAccountUrl = if (url.contains("/u/")) {
                 val match = Regex("""(https://antigravity\.google\.com/u/\d+/)""").find(url)
@@ -783,35 +989,6 @@ class MainActivity : ComponentActivity() {
                 DEFAULT_TEMPLATE_URL
             }
             saveSessionUrl(baseAccountUrl)
-        }
-    }
-
-    private fun probeTargetLatencyMs(targetUrl: String, onResult: (Long?) -> Unit) {
-        ioExecutor.execute {
-            var conn: HttpURLConnection? = null
-            val rtt: Long? = try {
-                val parsed = URL(targetUrl)
-                val port = if (parsed.port != -1) parsed.port else parsed.defaultPort
-                val probeUrl = URL(parsed.protocol, parsed.host, port, "/favicon.ico")
-                val t0 = SystemClock.elapsedRealtime()
-                conn = (probeUrl.openConnection() as HttpURLConnection).apply {
-                    requestMethod = "HEAD"
-                    connectTimeout = 3500
-                    readTimeout = 3500
-                    instanceFollowRedirects = false
-                    useCaches = false
-                    setRequestProperty("User-Agent", CHROME_UA)
-                }
-                conn.responseCode
-                (SystemClock.elapsedRealtime() - t0).coerceAtLeast(1L)
-            } catch (_: Exception) {
-                null
-            } finally {
-                try {
-                    conn?.disconnect()
-                } catch (_: Exception) {}
-            }
-            mainHandler.post { onResult(rtt) }
         }
     }
 
@@ -922,7 +1099,7 @@ class MainActivity : ComponentActivity() {
 
         val card = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(20), dp(20), dp(18))
+            setPadding(dp(20), dp(18), dp(20), dp(18))
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#1E293B"))
                 cornerRadius = 16 * density
@@ -935,39 +1112,118 @@ class MainActivity : ComponentActivity() {
         }
 
         val titleView = TextView(context).apply {
-            text = "Antigravity 连接与控制中心"
-            textSize = 18.5f
+            text = "🧭 通讯街道诊断与切换中心"
+            textSize = 18f
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(Color.parseColor("#F8FAFC"))
         }
         card.addView(titleView)
 
-        val latencyStatusView = TextView(context).apply {
-            text = "📡 正在检测当前活跃链路延迟..."
-            textSize = 12f
-            setTextColor(Color.parseColor("#94A3B8"))
-            setPadding(0, dp(6), 0, dp(12))
-        }
-        card.addView(latencyStatusView)
-
-        val activeUrlForProbe = (if (::webView.isInitialized) webView.url else null)
+        val liveCurrentUrl = (if (::webView.isInitialized) webView.url else null)
             ?.takeIf { it.startsWith("http") }
             ?: if (getConnectionMode() == MODE_LOCAL) getSavedLocalUrl() else (getSavedSessionUrl() ?: DEFAULT_TEMPLATE_URL)
 
-        probeTargetLatencyMs(activeUrlForProbe) { rtt ->
-            if (!dialog.isShowing) return@probeTargetLatencyMs
-            if (rtt != null) {
-                val qualityColor = when {
-                    rtt < 30L -> "#4ADE80"
-                    rtt < 300L -> "#38BDF8"
-                    rtt < 700L -> "#FACCEL".let { "#FACC15" }
-                    else -> "#F87171"
+        val streetCard = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8); bottomMargin = dp(10) }
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#0B1120"))
+                cornerRadius = 10 * density
+                setStroke((1 * density).toInt().coerceAtLeast(1), Color.parseColor("#334155"))
+            }
+        }
+
+        val currentStreetText = TextView(context).apply {
+            text = "当前正在走的街道: ${LocalDiscoveryManager.classifyChannelStreet(liveCurrentUrl)}\n正在测速与自检本地电脑通道..."
+            textSize = 12f
+            setTextColor(Color.parseColor("#E2E8F0"))
+            setLineSpacing(0f, 1.28f)
+        }
+        streetCard.addView(currentStreetText)
+
+        val quickSwitchActionBtn = TextView(context).apply {
+            visibility = View.GONE
+            textSize = 12.5f
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        }
+        streetCard.addView(quickSwitchActionBtn)
+        card.addView(streetCard)
+
+        val appCtx = applicationContext
+        val savedLocalSnap = getSavedLocalUrl()
+        ioExecutor.execute {
+            val activeRtt = measureUrlHeadRttSync(liveCurrentUrl)
+            val localBridge = LocalDiscoveryManager.probePreferredLocalUrl(appCtx, savedLocalSnap)
+            latestDetectedLocalBridge = localBridge
+
+            mainHandler.post {
+                if (!dialog.isShowing) return@post
+                val streetDesc = LocalDiscoveryManager.classifyChannelStreet(liveCurrentUrl)
+                val rttStr = if (activeRtt != null) "${activeRtt} ms" else "超时不可达"
+                val curHost = try { URL(liveCurrentUrl).host.lowercase() } catch (_: Exception) { "" }
+                val onLocalNow = LocalDiscoveryManager.isPrivateOrLocalHost(curHost)
+
+                if (onLocalNow) {
+                    currentStreetText.text =
+                        "✅ 当前街道: $streetDesc\n📡 实时往返延迟: $rttStr（纯内网物理直连，零外网中转）"
+                    quickSwitchActionBtn.visibility = View.VISIBLE
+                    quickSwitchActionBtn.text = "☁️ 点此一键切回「谷歌云端原版界面」（保留登录态）"
+                    quickSwitchActionBtn.setTextColor(Color.WHITE)
+                    quickSwitchActionBtn.background = GradientDrawable().apply {
+                        setColor(Color.parseColor("#0284C7"))
+                        cornerRadius = 8 * density
+                    }
+                    quickSwitchActionBtn.setOnClickListener {
+                        saveConnectionMode(MODE_CLOUD)
+                        val cloudTarget = getSavedSessionUrl() ?: DEFAULT_TEMPLATE_URL
+                        dialog.dismiss()
+                        webView.loadUrl(cloudTarget)
+                        refreshChannelHudTelemetry()
+                        applyImmersiveFullScreen()
+                    }
+                } else {
+                    when {
+                        localBridge != null && !localBridge.blockedByVpnTun -> {
+                            currentStreetText.text =
+                                "🔵 当前街道: $streetDesc（延迟 $rttStr，会话需绕行美国中转）\n🟢 本地通道检测成功: ${localBridge.label} 已就绪！"
+                            quickSwitchActionBtn.visibility = View.VISIBLE
+                            quickSwitchActionBtn.text = "⚡ 一键切到「本地极速直连街道」（<10ms 秒开 20MB 大会话）"
+                            quickSwitchActionBtn.setTextColor(Color.parseColor("#052E16"))
+                            quickSwitchActionBtn.background = GradientDrawable().apply {
+                                setColor(Color.parseColor("#4ADE80"))
+                                cornerRadius = 8 * density
+                            }
+                            quickSwitchActionBtn.setOnClickListener {
+                                saveLocalUrl(localBridge.url)
+                                saveConnectionMode(MODE_AUTO)
+                                dialog.dismiss()
+                                webView.loadUrl(localBridge.url)
+                                refreshChannelHudTelemetry()
+                                applyImmersiveFullScreen()
+                            }
+                        }
+                        localBridge != null && localBridge.blockedByVpnTun -> {
+                            currentStreetText.text =
+                                "🔵 当前街道: $streetDesc（延迟 $rttStr）\n⚠️ 物理 Wi-Fi 已通电脑 (${localBridge.url} · ${localBridge.rttMs}ms)，但被手机梯子全局代理拦截！请在 Clash/v2ray 开启「绕过局域网 (Bypass LAN)」即可秒连！"
+                            quickSwitchActionBtn.visibility = View.GONE
+                        }
+                        else -> {
+                            currentStreetText.text =
+                                "🔵 当前街道: $streetDesc（延迟 $rttStr）\n⚪ 本地直连状态: 未检测到本机桥接（请确认同 Wi-Fi / 组网且电脑运行了 start_local_bridge.bat）"
+                            quickSwitchActionBtn.visibility = View.GONE
+                        }
+                    }
                 }
-                latencyStatusView.setTextColor(Color.parseColor(qualityColor))
-                latencyStatusView.text = "📡 当前通道 (${getConnectionMode()}) 握手延迟: ${rtt} ms · 切模式不丢云端登录态"
-            } else {
-                latencyStatusView.setTextColor(Color.parseColor("#F87171"))
-                latencyStatusView.text = "⚠️ 当前目标不可达（可一键扫描本地电脑或切回云端）"
             }
         }
 
@@ -1016,10 +1272,10 @@ class MainActivity : ComponentActivity() {
         }
 
         val scanLocalBtn = TextView(context).apply {
-            text = "🔍 一键扫描 USB 极速通道 & 局域网/组网电脑 (8765)"
+            text = "🔍 手动全网段扫描 USB & 局域网/组网电脑 (8765)"
             textSize = 12.5f
             setTextColor(Color.parseColor("#4ADE80"))
-            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setPadding(dp(12), dp(9), dp(12), dp(9))
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#0F172A"))
                 cornerRadius = 8 * density
@@ -1028,18 +1284,18 @@ class MainActivity : ComponentActivity() {
             isClickable = true
             isFocusable = true
             setOnClickListener { btn ->
-                (btn as TextView).text = "⏳ 正在并发扫描 USB (127.0.0.1) 与内网网段..."
+                (btn as TextView).text = "⏳ 正在发送 UDP 广播并扫描 USB / 内网..."
                 discoveredListContainer.removeAllViews()
                 val draftLocal = if (selectedMode != MODE_CLOUD) urlInputEdit.text.toString() else getSavedLocalUrl()
                 ioExecutor.execute {
-                    val found = LocalDiscoveryManager.scanAllLocalEndpoints(draftLocal)
+                    val found = LocalDiscoveryManager.scanAllLocalEndpoints(appCtx, draftLocal)
                     mainHandler.post {
                         if (!dialog.isShowing) return@post
-                        btn.text = "🔍 重新扫描 USB & 局域网/组网电脑 (发现 ${found.size} 台)"
+                        btn.text = "🔍 重新扫描 USB & 局域网/组网电脑 (发现 ${found.size} 个通道)"
                         discoveredListContainer.removeAllViews()
                         if (found.isEmpty()) {
                             discoveredListContainer.addView(TextView(context).apply {
-                                text = "未扫到在线桥接端：请在电脑双击运行 pc_bridge/start_local_bridge.bat，或直接填写 IP:端口"
+                                text = "未扫到在线桥接通道：请确认手机与电脑在同一 Wi-Fi / 组网，且电脑已启动 start_local_bridge.bat"
                                 textSize = 11.5f
                                 setTextColor(Color.parseColor("#F87171"))
                                 setPadding(dp(4), dp(6), dp(4), dp(4))
@@ -1047,9 +1303,10 @@ class MainActivity : ComponentActivity() {
                         } else {
                             for (ep in found) {
                                 discoveredListContainer.addView(TextView(context).apply {
-                                    text = "${ep.label}\n${ep.url}  [点击直连]"
+                                    val actionHint = if (ep.blockedByVpnTun) "[需在梯子开启绕过局域网]" else "[点击立即走此街道]"
+                                    text = "${ep.label}\n${ep.url}  $actionHint"
                                     textSize = 12f
-                                    setTextColor(Color.parseColor("#E2E8F0"))
+                                    setTextColor(Color.parseColor(if (ep.blockedByVpnTun) "#FCD34D" else "#E2E8F0"))
                                     setPadding(dp(10), dp(8), dp(10), dp(8))
                                     layoutParams = LinearLayout.LayoutParams(
                                         ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1058,16 +1315,20 @@ class MainActivity : ComponentActivity() {
                                     background = GradientDrawable().apply {
                                         setColor(Color.parseColor("#0B1120"))
                                         cornerRadius = 8 * density
-                                        setStroke((1 * density).toInt().coerceAtLeast(1), Color.parseColor("#2563EB"))
+                                        setStroke(
+                                            (1 * density).toInt().coerceAtLeast(1),
+                                            Color.parseColor(if (ep.blockedByVpnTun) "#D97706" else "#2563EB")
+                                        )
                                     }
                                     setOnClickListener {
                                         saveLocalUrl(ep.url)
                                         if (selectedMode == MODE_CLOUD) {
-                                            selectedMode = MODE_LOCAL
+                                            selectedMode = MODE_AUTO
                                         }
                                         saveConnectionMode(selectedMode)
                                         dialog.dismiss()
                                         webView.loadUrl(ep.url)
+                                        refreshChannelHudTelemetry()
                                         applyImmersiveFullScreen()
                                     }
                                 })
@@ -1095,23 +1356,21 @@ class MainActivity : ComponentActivity() {
             }
 
             if (selectedMode == MODE_CLOUD) {
-                cloudInputLabel.text = "☁️ 云端工作区地址（独立保存，保留全部谷歌 Cookie）"
+                cloudInputLabel.text = "☁️ 云端工作区地址（保留全部谷歌登录态）"
                 urlInputEdit.hint = "https://antigravity.google.com"
                 val cloudUrl = getSavedSessionUrl() ?: DEFAULT_TEMPLATE_URL
                 urlInputEdit.setText(cloudUrl)
                 urlInputEdit.setSelection(cloudUrl.length)
-                localScanSection.visibility = View.VISIBLE
             } else {
                 cloudInputLabel.text = if (selectedMode == MODE_AUTO) {
-                    "⚡ 智能自动首选本地地址（插线走 USB 127.0.0.1 → 局域网 → 离线自动回退云端）"
+                    "⚡ 智能自动首选本地地址（USB优先 → 局域网广播发现 → 离线回退云端）"
                 } else {
-                    "🔌 本地直连地址（支持 http://192.168.x.x:8765 / 10.x 异地组网 / USB 127.0.0.1:8765）"
+                    "🔌 强制本地直连地址（http://192.168.8.101:8765 或 10.81.0.10:8765）"
                 }
                 urlInputEdit.hint = "http://192.168.8.101:8765"
                 val locUrl = getSavedLocalUrl()
                 urlInputEdit.setText(locUrl)
                 urlInputEdit.setSelection(locUrl.length)
-                localScanSection.visibility = View.VISIBLE
             }
         }
 
@@ -1148,7 +1407,7 @@ class MainActivity : ComponentActivity() {
 
         val optionsBox = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(6), 0, dp(10))
+            setPadding(0, dp(4), 0, dp(8))
         }
 
         fun createToggleItem(
@@ -1158,12 +1417,12 @@ class MainActivity : ComponentActivity() {
         ): TextView {
             return TextView(context).apply {
                 textSize = 12.5f
-                setPadding(dp(12), dp(9), dp(12), dp(9))
+                setPadding(dp(12), dp(8), dp(12), dp(8))
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply {
-                    bottomMargin = dp(7)
+                    bottomMargin = dp(6)
                 }
                 isClickable = true
                 isFocusable = true
@@ -1192,7 +1451,18 @@ class MainActivity : ComponentActivity() {
         optionsBox.addView(
             createToggleItem(
                 labelProvider = {
-                    if (isKeepAliveEnabled()) "🛡️ 后台永久保活防刷新: 已开启 (前台服务+防冻结)"
+                    if (isHudPillEnabled()) "🧭 右上角实时通讯街道悬浮胶囊: 显示中 (可自由拖动)"
+                    else "🧭 右上角实时通讯街道悬浮胶囊: 已隐藏"
+                },
+                activeProvider = { isHudPillEnabled() },
+                onToggle = { setHudPillEnabled(!isHudPillEnabled()) }
+            )
+        )
+
+        optionsBox.addView(
+            createToggleItem(
+                labelProvider = {
+                    if (isKeepAliveEnabled()) "🛡️ 后台永久保活防刷新: 已开启"
                     else "🛡️ 后台永久保活防刷新: 已关闭"
                 },
                 activeProvider = { isKeepAliveEnabled() },
@@ -1203,7 +1473,7 @@ class MainActivity : ComponentActivity() {
         optionsBox.addView(
             createToggleItem(
                 labelProvider = {
-                    if (isIgnoringBatteryOptimizations()) "🔋 系统省电白名单: 已豁免 (无后台限制)"
+                    if (isIgnoringBatteryOptimizations()) "🔋 系统省电白名单: 已豁免"
                     else "🔋 系统省电白名单: 未开启 (点击一键加入防杀后台)"
                 },
                 activeProvider = { isIgnoringBatteryOptimizations() },
@@ -1211,8 +1481,6 @@ class MainActivity : ComponentActivity() {
                     if (!isIgnoringBatteryOptimizations()) {
                         dialog.dismiss()
                         requestBatteryOptimizationExemption()
-                    } else {
-                        Toast.makeText(context, "当前已处于系统省电白名单中", Toast.LENGTH_SHORT).show()
                     }
                 }
             )
@@ -1221,46 +1489,19 @@ class MainActivity : ComponentActivity() {
         optionsBox.addView(
             createToggleItem(
                 labelProvider = {
-                    if (isFastImageUploadEnabled()) "⚡ 大图上传智能压缩加速: 已开启 (提速 20x)"
-                    else "⚡ 大图上传智能压缩加速: 已关闭 (原图直传)"
+                    if (isFastImageUploadEnabled()) "⚡ 大图上传智能压缩加速: 已开启"
+                    else "⚡ 大图上传智能压缩加速: 已关闭"
                 },
                 activeProvider = { isFastImageUploadEnabled() },
                 onToggle = { setFastImageUploadEnabled(!isFastImageUploadEnabled()) }
             )
         )
 
-        val reconnectBtn = TextView(context).apply {
-            text = "🚀 刷新底层连接池并无损重连 (不清除登录态)"
-            textSize = 12.5f
-            setTextColor(Color.parseColor("#FDE047"))
-            setPadding(dp(12), dp(9), dp(12), dp(9))
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply {
-                bottomMargin = dp(7)
-            }
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#0F172A"))
-                cornerRadius = 8 * density
-                setStroke((1 * density).toInt().coerceAtLeast(1), Color.parseColor("#CA8A04"))
-            }
-            isClickable = true
-            isFocusable = true
-            setOnClickListener {
-                dialog.dismiss()
-                webView.setNetworkAvailable(true)
-                webView.reload()
-                applyImmersiveFullScreen()
-            }
-        }
-        optionsBox.addView(reconnectBtn)
-
         val switchAccountBtn = TextView(context).apply {
             text = "🔄 切换谷歌云端账号 (Switch Google Account)"
             textSize = 12.5f
             setTextColor(Color.parseColor("#38BDF8"))
-            setPadding(dp(12), dp(9), dp(12), dp(9))
+            setPadding(dp(12), dp(8), dp(12), dp(8))
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#0F172A"))
                 cornerRadius = 8 * density
@@ -1274,6 +1515,7 @@ class MainActivity : ComponentActivity() {
                 val chooserUrl = "https://accounts.google.com/AccountChooser?continue=https://antigravity.google.com/"
                 saveSessionUrl(DEFAULT_TEMPLATE_URL)
                 webView.loadUrl(chooserUrl)
+                refreshChannelHudTelemetry()
                 applyImmersiveFullScreen()
             }
         }
@@ -1323,7 +1565,7 @@ class MainActivity : ComponentActivity() {
         }
 
         val connectBtn = Button(context).apply {
-            text = "应用并连接"
+            text = "应用并切换街道"
             setTextColor(Color.WHITE)
             textSize = 14f
             background = GradientDrawable().apply {
@@ -1345,6 +1587,7 @@ class MainActivity : ComponentActivity() {
                     saveLastActiveUrl(cloudUrl)
                     dialog.dismiss()
                     webView.loadUrl(cloudUrl)
+                    refreshChannelHudTelemetry()
                 } else {
                     val locUrl = when {
                         rawInput.isEmpty() -> DEFAULT_LOCAL_URL
@@ -1380,7 +1623,7 @@ class MainActivity : ComponentActivity() {
         dialog.window?.let { win ->
             val displayMetrics = resources.displayMetrics
             win.setLayout(
-                (displayMetrics.widthPixels * 0.93).toInt(),
+                (displayMetrics.widthPixels * 0.94).toInt(),
                 ViewGroup.LayoutParams.WRAP_CONTENT
             )
         }
@@ -1414,8 +1657,17 @@ class MainActivity : ComponentActivity() {
         cookieManager.setAcceptThirdPartyCookies(targetWebView, true)
 
         targetWebView.webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(
+                view: WebView?,
+                request: WebResourceRequest?
+            ): WebResourceResponse? {
+                WebSubresourceCache.maybeServeStaticAsset(applicationContext, request)?.let { return it }
+                return super.shouldInterceptRequest(view, request)
+            }
+
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
+                refreshChannelHudTelemetry()
             }
 
             override fun onPageCommitVisible(view: WebView?, url: String?) {
@@ -1433,6 +1685,7 @@ class MainActivity : ComponentActivity() {
                 dismissSplashOverlay()
                 persistNavigatedUrl(url)
                 flushCookiesAsync()
+                refreshChannelHudTelemetry()
 
                 view?.evaluateJavascript(
                     """
@@ -1446,6 +1699,8 @@ class MainActivity : ComponentActivity() {
 
                                 if (window.location.hostname.indexOf('google.com') !== -1) {
                                     var origins = [
+                                        'https://daily-cloudcode-pa.googleapis.com',
+                                        'https://generativelanguage.googleapis.com',
                                         'https://www.gstatic.com',
                                         'https://fonts.gstatic.com',
                                         'https://apis.google.com',
@@ -1473,7 +1728,6 @@ class MainActivity : ComponentActivity() {
                 } catch (_: Exception) {
                     null
                 }
-                // Allow self-signed TLS strictly for private LAN / loopback / WireGuard / Tailscale IPs
                 if (LocalDiscoveryManager.isPrivateOrLocalHost(host)) {
                     handler?.proceed()
                 } else {
@@ -1511,27 +1765,19 @@ class MainActivity : ComponentActivity() {
                     dismissSplashOverlay()
                     val failedUrl = request.url?.toString().orEmpty()
                     val failedHost = request.url?.host
-                    // If AUTO mode local endpoint dropped offline, seamlessly fail over to Cloud
                     if (getConnectionMode() == MODE_AUTO && LocalDiscoveryManager.isPrivateOrLocalHost(failedHost)) {
                         val cloudFallback = getSavedSessionUrl() ?: DEFAULT_TEMPLATE_URL
                         if (!failedUrl.startsWith("https://antigravity.google.com")) {
                             Toast.makeText(
                                 this@MainActivity,
-                                "本地通道离线，已自动无缝切回云端会话",
+                                "本地通道离线，已自动无缝切回云端街道",
                                 Toast.LENGTH_SHORT
                             ).show()
                             view?.loadUrl(cloudFallback)
                             return
                         }
                     }
-                    val code = error?.errorCode ?: 0
-                    if (code == ERROR_HOST_LOOKUP || code == ERROR_CONNECT || code == ERROR_TIMEOUT) {
-                        Toast.makeText(
-                            this@MainActivity,
-                            "目标不可达，三指轻点可一键扫描本地电脑或切换云端",
-                            Toast.LENGTH_SHORT
-                        ).show()
-                    }
+                    refreshChannelHudTelemetry()
                 }
             }
 
@@ -1704,7 +1950,10 @@ class MainActivity : ComponentActivity() {
             webView.onResume()
             webView.resumeTimers()
             warmUpActiveConnection()
+            refreshChannelHudTelemetry()
         }
+        mainHandler.removeCallbacks(hudRefreshRunnable)
+        mainHandler.postDelayed(hudRefreshRunnable, HUD_POLL_INTERVAL_MS)
         if (isKeepAliveEnabled() && !KeepAliveService.isRunning) {
             KeepAliveService.start(this)
         }
@@ -1865,7 +2114,7 @@ class MainActivity : ComponentActivity() {
             exitHintToast?.cancel()
             exitHintToast = Toast.makeText(
                 this,
-                "再按一次返回桌面（三指轻点或长按返回呼出菜单）",
+                "再按一次返回桌面（点右上角街道胶囊或三指轻点切通道）",
                 Toast.LENGTH_SHORT
             ).also { it.show() }
         }
