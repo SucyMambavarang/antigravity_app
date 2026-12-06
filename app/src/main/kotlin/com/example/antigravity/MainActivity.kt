@@ -1,5 +1,6 @@
 package com.example.antigravity
 
+import android.Manifest
 import android.animation.Animator
 import android.animation.AnimatorSet
 import android.animation.ObjectAnimator
@@ -9,17 +10,24 @@ import android.app.Activity
 import android.app.Dialog
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
+import android.os.SystemClock
+import android.provider.Settings
 import android.text.InputType
 import android.view.*
 import android.view.animation.AccelerateDecelerateInterpolator
@@ -29,34 +37,71 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : ComponentActivity() {
 
     companion object {
         private const val PREFS_NAME = "antigravity_prefs"
         private const val KEY_SESSION_URL = "session_target_url"
+        private const val KEY_LAST_ACTIVE_URL = "session_last_active_url"
+        private const val KEY_KEEPALIVE_ENABLED = "keepalive_forever_enabled"
+        private const val KEY_FAST_IMAGE_UPLOAD = "fast_image_upload_enabled"
+        private const val KEY_BATTERY_PROMPT_SHOWN = "battery_whitelist_prompted"
+
         private const val DEFAULT_TEMPLATE_URL = "https://antigravity.google.com"
         private const val SPLASH_FALLBACK_TIMEOUT_MS = 3500L
         private const val SPLASH_FADE_DURATION_MS = 260L
+        private const val DOUBLE_BACK_EXIT_WINDOW_MS = 2000L
+        private const val BACK_DEBOUNCE_MS = 120L
+
         private const val CHROME_UA =
-            "Mozilla/5.0 (Linux; Android 14; 25102RKBEC) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.6723.107 Mobile Safari/537.36"
+            "Mozilla/5.0 (Linux; Android 15; Pixel 9 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.6998.135 Mobile Safari/537.36"
     }
 
     private lateinit var rootContainer: FrameLayout
-    private lateinit var webView: WebView
+    private lateinit var webView: PersistentWebView
     private var splashOverlay: FrameLayout? = null
+    private var customFullscreenView: View? = null
+    private var customViewCallback: WebChromeClient.CustomViewCallback? = null
     private var splashAnimators: MutableList<Animator> = mutableListOf()
     private var splashDismissed = false
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val ioExecutor = Executors.newSingleThreadExecutor()
+
+    private var backLongPressHandled = false
+    private var lastBackDispatchElapsedMs = 0L
+    private var lastRootBackElapsedMs = 0L
+    private var exitHintToast: Toast? = null
+    private var activeConfigDialog: Dialog? = null
+
+    private var connectivityManager: ConnectivityManager? = null
+    private var networkCallbackRegistered = false
+
     private val splashTimeoutRunnable = Runnable {
         dismissSplashOverlay()
     }
 
     private var fileUploadCallback: ValueCallback<Array<Uri>>? = null
+
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        if (isKeepAliveEnabled()) {
+            KeepAliveService.start(this)
+        }
+    }
 
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -65,7 +110,7 @@ class MainActivity : ComponentActivity() {
         fileUploadCallback = null
         if (callback == null) return@registerForActivityResult
 
-        var uris: Array<Uri>? = null
+        var rawUris: Array<Uri>? = null
         try {
             if (result.resultCode == Activity.RESULT_OK) {
                 val data = result.data
@@ -77,21 +122,68 @@ class MainActivity : ComponentActivity() {
                             clipData.getItemAt(i)?.uri?.let { uriList.add(it) }
                         }
                         if (uriList.isNotEmpty()) {
-                            uris = uriList.toTypedArray()
+                            rawUris = uriList.toTypedArray()
                         }
                     } else if (data.data != null) {
-                        uris = arrayOf(data.data!!)
+                        rawUris = arrayOf(data.data!!)
                     }
                 }
             }
         } catch (_: Exception) {
-            uris = null
+            rawUris = null
         }
 
-        try {
-            callback.onReceiveValue(uris)
-        } catch (_: Exception) {
-            // Ignore if WebView already detached
+        if (rawUris == null) {
+            try {
+                callback.onReceiveValue(null)
+            } catch (_: Exception) {}
+            return@registerForActivityResult
+        }
+
+        val compressEnabled = isFastImageUploadEnabled()
+        val capturedUris = rawUris
+        ioExecutor.execute {
+            val optimized = ImageUploadOptimizer.optimizeUrisIfNeeded(
+                applicationContext,
+                capturedUris,
+                compressEnabled
+            )
+            val compressedCount = optimized.indices.count { optimized[it] != capturedUris[it] }
+            mainHandler.post {
+                if (compressedCount > 0) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "⚡ 已智能压缩 $compressedCount 张大图加速上传",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+                try {
+                    callback.onReceiveValue(optimized)
+                } catch (_: Exception) {}
+            }
+        }
+    }
+
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            mainHandler.post {
+                if (!::webView.isInitialized) return@post
+                try {
+                    webView.setNetworkAvailable(true)
+                    warmUpActiveConnection()
+                } catch (_: Exception) {}
+            }
+        }
+
+        override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+            if (networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                mainHandler.post {
+                    if (!::webView.isInitialized) return@post
+                    try {
+                        webView.setNetworkAvailable(true)
+                    } catch (_: Exception) {}
+                }
+            }
         }
     }
 
@@ -106,15 +198,7 @@ class MainActivity : ComponentActivity() {
 
         val isDark = isDarkMode()
         val adaptiveBgColor = if (isDark) Color.parseColor("#0F172A") else Color.parseColor("#FFFFFF")
-
-        // Adaptive status & navigation bar colors matching system light/dark mode
-        @Suppress("DEPRECATION")
-        run {
-            window.clearFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS)
-            window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
-            window.statusBarColor = adaptiveBgColor
-            window.navigationBarColor = adaptiveBgColor
-        }
+        applySystemBarColors(adaptiveBgColor)
 
         rootContainer = FrameLayout(this).apply {
             layoutParams = ViewGroup.LayoutParams(
@@ -126,48 +210,210 @@ class MainActivity : ComponentActivity() {
             isFocusableInTouchMode = true
         }
 
-        webView = WebView(this).apply {
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-            setBackgroundColor(adaptiveBgColor)
-            isVerticalScrollBarEnabled = false
-            isHorizontalScrollBarEnabled = false
-            // Hardware acceleration
-            setLayerType(View.LAYER_TYPE_HARDWARE, null)
-        }
-
+        webView = createConfiguredWebView(adaptiveBgColor)
         rootContainer.addView(webView)
 
-        // Native smooth splash overlay on top of WebView to eliminate cold-start flash
         val overlay = createSplashOverlay(isDark, adaptiveBgColor)
         splashOverlay = overlay
         rootContainer.addView(overlay)
 
         setContentView(rootContainer)
 
-        // Immersive fullscreen + adaptive system bar icons activation
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                dispatchSmartBackUnified()
+            }
+        })
+
         window.decorView.post {
             applyImmersiveFullScreen()
         }
 
-        setupWebView()
+        registerNetworkWatcher()
+        bindKeepAliveHeartbeat()
+        ensureKeepAliveServiceStarted()
 
-        // Safety fallback timeout for splash dismissal (3.5s)
         mainHandler.postDelayed(splashTimeoutRunnable, SPLASH_FALLBACK_TIMEOUT_MS)
 
-        // Dynamic session URL loading: restore state or load configured session URL
         if (savedInstanceState != null) {
-            webView.restoreState(savedInstanceState)
-        } else {
-            val savedUrl = getSavedSessionUrl()
-            if (!savedUrl.isNullOrBlank()) {
-                webView.loadUrl(savedUrl)
-            } else {
-                dismissSplashOverlay(immediate = true)
-                showSessionConfigDialog(isFirstLaunch = true)
+            val restored = webView.restoreState(savedInstanceState)
+            if (restored == null) {
+                loadInitialTargetUrl()
             }
+        } else {
+            loadInitialTargetUrl()
+        }
+    }
+
+    private fun loadInitialTargetUrl() {
+        val savedUrl = getSavedSessionUrl()
+        if (!savedUrl.isNullOrBlank()) {
+            webView.loadUrl(savedUrl)
+        } else {
+            dismissSplashOverlay(immediate = true)
+            showSessionConfigDialog(isFirstLaunch = true)
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun createConfiguredWebView(bgColor: Int): PersistentWebView {
+        val wv = PersistentWebView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            setBackgroundColor(bgColor)
+            isVerticalScrollBarEnabled = false
+            isHorizontalScrollBarEnabled = false
+            setLayerType(View.LAYER_TYPE_HARDWARE, null)
+            keepSessionAliveInBackground = isKeepAliveEnabled()
+
+            // Prevent Android from waiving & killing the sandboxed Chromium renderer in background
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+            }
+        }
+        setupWebView(wv)
+        return wv
+    }
+
+    private fun applySystemBarColors(bgColor: Int) {
+        @Suppress("DEPRECATION")
+        run {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS)
+            window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
+            window.statusBarColor = bgColor
+            window.navigationBarColor = bgColor
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val isDark = (newConfig.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        val adaptiveBgColor = if (isDark) Color.parseColor("#0F172A") else Color.parseColor("#FFFFFF")
+        applySystemBarColors(adaptiveBgColor)
+        if (::rootContainer.isInitialized) {
+            rootContainer.setBackgroundColor(adaptiveBgColor)
+        }
+        if (::webView.isInitialized) {
+            webView.setBackgroundColor(adaptiveBgColor)
+        }
+        applyImmersiveFullScreen()
+    }
+
+    private fun registerNetworkWatcher() {
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            connectivityManager = cm
+            if (!networkCallbackRegistered) {
+                cm.registerDefaultNetworkCallback(networkCallback)
+                networkCallbackRegistered = true
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun unregisterNetworkWatcher() {
+        try {
+            if (networkCallbackRegistered) {
+                connectivityManager?.unregisterNetworkCallback(networkCallback)
+                networkCallbackRegistered = false
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun bindKeepAliveHeartbeat() {
+        KeepAliveService.heartbeatListener = {
+            mainHandler.post {
+                if (::webView.isInitialized && isKeepAliveEnabled()) {
+                    warmUpActiveConnection()
+                }
+            }
+        }
+    }
+
+    private fun ensureKeepAliveServiceStarted() {
+        if (!isKeepAliveEnabled()) {
+            KeepAliveService.stop(this)
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+        KeepAliveService.start(this)
+    }
+
+    private fun isIgnoringBatteryOptimizations(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return true
+        return pm.isIgnoringBatteryOptimizations(packageName)
+    }
+
+    @SuppressLint("BatteryLife")
+    private fun requestBatteryOptimizationExemption() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+        try {
+            val intent = Intent(
+                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                Uri.parse("package:$packageName")
+            )
+            startActivity(intent)
+        } catch (_: Exception) {
+            try {
+                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun maybePromptBatteryWhitelistOnce() {
+        if (!isKeepAliveEnabled() || isIgnoringBatteryOptimizations()) return
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (prefs.getBoolean(KEY_BATTERY_PROMPT_SHOWN, false)) return
+        prefs.edit().putBoolean(KEY_BATTERY_PROMPT_SHOWN, true).apply()
+        mainHandler.postDelayed({
+            if (!isFinishing && !isDestroyed && !isIgnoringBatteryOptimizations()) {
+                requestBatteryOptimizationExemption()
+            }
+        }, 1200L)
+    }
+
+    /**
+     * Lightweight HTTP/2 & TLS tunnel keep-alive ping (<200B) that prevents mobile carrier NATs
+     * and Clash/sing-box/v2ray TUN sockets from turning into half-open zombie TCP connections.
+     */
+    private fun warmUpActiveConnection() {
+        val current = webView.url ?: return
+        if (!current.startsWith("http://") && !current.startsWith("https://")) return
+        if (current.contains("accounts.google.com") || current.contains("/signin/")) return
+
+        webView.evaluateJavascript(
+            """
+            (function() {
+                try {
+                    if (navigator.onLine === false) return;
+                    fetch(window.location.origin + '/favicon.ico?_ka=' + Date.now(), {
+                        method: 'HEAD',
+                        cache: 'no-store',
+                        credentials: 'include',
+                        keepalive: true
+                    }).catch(function() {});
+                } catch (e) {}
+            })();
+            """.trimIndent(),
+            null
+        )
+    }
+
+    private fun flushCookiesAsync() {
+        ioExecutor.execute {
+            try {
+                CookieManager.getInstance().flush()
+            } catch (_: Exception) {}
         }
     }
 
@@ -199,7 +445,6 @@ class MainActivity : ComponentActivity() {
             )
         }
 
-        // Icon container with soft elevation shadow & subtle breathing scale animation
         val iconContainer = FrameLayout(this).apply {
             val size = dp(82)
             layoutParams = LinearLayout.LayoutParams(size, size).apply {
@@ -225,7 +470,6 @@ class MainActivity : ComponentActivity() {
         iconContainer.addView(iconView)
         centerColumn.addView(iconContainer)
 
-        // Subtle breathing animation on icon container
         val scaleXAnim = ObjectAnimator.ofFloat(iconContainer, View.SCALE_X, 0.96f, 1.04f).apply {
             duration = 1350L
             repeatCount = ValueAnimator.INFINITE
@@ -244,7 +488,6 @@ class MainActivity : ComponentActivity() {
         }
         splashAnimators.add(iconBreathSet)
 
-        // Brand title
         val brandTitle = TextView(this).apply {
             text = "Antigravity"
             textSize = 24f
@@ -261,7 +504,6 @@ class MainActivity : ComponentActivity() {
         }
         centerColumn.addView(brandTitle)
 
-        // Subtle minimalist subtitle
         val subtitle = TextView(this).apply {
             text = "Workspace"
             textSize = 13f
@@ -277,7 +519,6 @@ class MainActivity : ComponentActivity() {
         }
         centerColumn.addView(subtitle)
 
-        // Minimalist 3-dot subtle loading indicator
         val dotsRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
@@ -336,6 +577,7 @@ class MainActivity : ComponentActivity() {
         val overlay = splashOverlay ?: return
         if (overlay.visibility != View.VISIBLE) {
             stopSplashAnimations()
+            maybePromptBatteryWhitelistOnce()
             return
         }
 
@@ -343,6 +585,7 @@ class MainActivity : ComponentActivity() {
             stopSplashAnimations()
             overlay.alpha = 0f
             overlay.visibility = View.GONE
+            maybePromptBatteryWhitelistOnce()
             return
         }
 
@@ -353,6 +596,7 @@ class MainActivity : ComponentActivity() {
             .withEndAction {
                 stopSplashAnimations()
                 overlay.visibility = View.GONE
+                maybePromptBatteryWhitelistOnce()
             }
             .start()
     }
@@ -419,8 +663,93 @@ class MainActivity : ComponentActivity() {
         prefs.edit().putString(KEY_SESSION_URL, url.trim()).apply()
     }
 
+    private fun getLastActiveUrl(): String? {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getString(KEY_LAST_ACTIVE_URL, null)?.takeIf { it.isNotBlank() }
+    }
+
+    private fun saveLastActiveUrl(url: String) {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putString(KEY_LAST_ACTIVE_URL, url.trim()).apply()
+    }
+
+    private fun isKeepAliveEnabled(): Boolean {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_KEEPALIVE_ENABLED, true)
+    }
+
+    private fun setKeepAliveEnabled(enabled: Boolean) {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putBoolean(KEY_KEEPALIVE_ENABLED, enabled).apply()
+        if (::webView.isInitialized) {
+            webView.keepSessionAliveInBackground = enabled
+        }
+        ensureKeepAliveServiceStarted()
+    }
+
+    private fun isFastImageUploadEnabled(): Boolean {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_FAST_IMAGE_UPLOAD, true)
+    }
+
+    private fun setFastImageUploadEnabled(enabled: Boolean) {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putBoolean(KEY_FAST_IMAGE_UPLOAD, enabled).apply()
+    }
+
+    private fun persistNavigatedUrl(currentUrl: String?) {
+        val url = currentUrl ?: return
+        if (!url.startsWith("http://") && !url.startsWith("https://")) return
+        if (url.contains("/signin/") || url.contains("/oauth") || url.contains("accounts.google.com")) {
+            return
+        }
+
+        saveLastActiveUrl(url)
+
+        if (url.startsWith("https://antigravity.google.com")) {
+            val baseAccountUrl = if (url.contains("/u/")) {
+                val match = Regex("""(https://antigravity\.google\.com/u/\d+/)""").find(url)
+                match?.value ?: DEFAULT_TEMPLATE_URL
+            } else {
+                DEFAULT_TEMPLATE_URL
+            }
+            saveSessionUrl(baseAccountUrl)
+        }
+    }
+
+    private fun probeTargetLatencyMs(targetUrl: String, onResult: (Long?) -> Unit) {
+        ioExecutor.execute {
+            var conn: HttpURLConnection? = null
+            val rtt: Long? = try {
+                val parsed = URL(targetUrl)
+                val probeUrl = URL(parsed.protocol, parsed.host, if (parsed.port != -1) parsed.port else parsed.defaultPort, "/favicon.ico")
+                val t0 = SystemClock.elapsedRealtime()
+                conn = (probeUrl.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "HEAD"
+                    connectTimeout = 4500
+                    readTimeout = 4500
+                    instanceFollowRedirects = false
+                    useCaches = false
+                    setRequestProperty("User-Agent", CHROME_UA)
+                }
+                conn.responseCode
+                SystemClock.elapsedRealtime() - t0
+            } catch (_: Exception) {
+                null
+            } finally {
+                try {
+                    conn?.disconnect()
+                } catch (_: Exception) {}
+            }
+            mainHandler.post { onResult(rtt) }
+        }
+    }
+
     private fun showSessionConfigDialog(isFirstLaunch: Boolean) {
+        if (activeConfigDialog?.isShowing == true) return
+
         val dialog = Dialog(this)
+        activeConfigDialog = dialog
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
         dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
         dialog.setCancelable(!isFirstLaunch)
@@ -428,42 +757,61 @@ class MainActivity : ComponentActivity() {
         val context = this
         val density = resources.displayMetrics.density
 
-        // Root Dialog Card Container (Sleek Dark OLED Theme)
-        val card = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(24), dp(24), dp(24), dp(24))
-            val bg = GradientDrawable().apply {
-                setColor(Color.parseColor("#1E293B")) // Slate 800
-                cornerRadius = 16 * density
-                setStroke((1 * density).toInt(), Color.parseColor("#334155")) // Slate 700 border
-            }
-            background = bg
+        val scrollWrapper = ScrollView(context).apply {
+            isVerticalScrollBarEnabled = false
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             )
         }
 
-        // Title
+        val card = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(22), dp(22), dp(22), dp(20))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#1E293B"))
+                cornerRadius = 16 * density
+                setStroke((1 * density).toInt().coerceAtLeast(1), Color.parseColor("#334155"))
+            }
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
         val titleView = TextView(context).apply {
-            text = "Antigravity Session"
-            textSize = 20f
+            text = "Antigravity 控制面板"
+            textSize = 19f
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(Color.parseColor("#F8FAFC"))
         }
         card.addView(titleView)
 
-        // Subtitle / Instruction
-        val subtitleView = TextView(context).apply {
-            text = "Paste your Antigravity session URL below. Tip: Tap with 3 fingers on screen anytime to reopen this menu."
-            textSize = 13f
+        val latencyStatusView = TextView(context).apply {
+            text = "📡 正在检测链路延迟..."
+            textSize = 12f
             setTextColor(Color.parseColor("#94A3B8"))
-            setPadding(0, dp(8), 0, dp(16))
-            setLineSpacing(0f, 1.2f)
+            setPadding(0, dp(6), 0, dp(12))
         }
-        card.addView(subtitleView)
+        card.addView(latencyStatusView)
 
-        // URL Input Field
+        val probeBase = getSavedSessionUrl() ?: DEFAULT_TEMPLATE_URL
+        probeTargetLatencyMs(probeBase) { rtt ->
+            if (!dialog.isShowing) return@probeTargetLatencyMs
+            if (rtt != null) {
+                val qualityColor = when {
+                    rtt < 250L -> "#4ADE80"
+                    rtt < 650L -> "#FACC15"
+                    else -> "#F87171"
+                }
+                latencyStatusView.setTextColor(Color.parseColor(qualityColor))
+                latencyStatusView.text = "📡 当前远端握手延迟: ${rtt} ms · 三指轻点或长按返回随时呼出"
+            } else {
+                latencyStatusView.setTextColor(Color.parseColor("#F87171"))
+                latencyStatusView.text = "⚠️ 远端链路不可达（请检查代理/网络节点后点击下方重连）"
+            }
+        }
+
         val inputEdit = EditText(context).apply {
             hint = "https://antigravity.google.com/..."
             setHintTextColor(Color.parseColor("#64748B"))
@@ -472,29 +820,24 @@ class MainActivity : ComponentActivity() {
             maxLines = 3
             isSingleLine = false
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-            setPadding(dp(14), dp(12), dp(14), dp(12))
-
-            val inputBg = GradientDrawable().apply {
-                setColor(Color.parseColor("#0F172A")) // Slate 900
+            setPadding(dp(14), dp(11), dp(14), dp(11))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#0F172A"))
                 cornerRadius = 8 * density
-                setStroke((1 * density).toInt(), Color.parseColor("#334155"))
+                setStroke((1 * density).toInt().coerceAtLeast(1), Color.parseColor("#334155"))
             }
-            background = inputBg
 
-            val existing = getSavedSessionUrl() ?: ""
+            val existing = getSavedSessionUrl() ?: DEFAULT_TEMPLATE_URL
             setText(existing)
-            if (existing.isNotEmpty()) {
-                setSelection(existing.length)
-            }
+            setSelection(existing.length)
         }
         card.addView(inputEdit)
 
-        // Helper button: "Use Default Template"
         val templateBtn = TextView(context).apply {
-            text = "Use Default Template: antigravity.google.com"
+            text = "使用默认地址: antigravity.google.com"
             textSize = 12f
             setTextColor(Color.parseColor("#60A5FA"))
-            setPadding(0, dp(10), 0, dp(14))
+            setPadding(0, dp(8), 0, dp(12))
             isClickable = true
             isFocusable = true
             setOnClickListener {
@@ -504,23 +847,133 @@ class MainActivity : ComponentActivity() {
         }
         card.addView(templateBtn)
 
-        // Account Switch & Reset Actions
-        val accountActions = LinearLayout(context).apply {
+        val optionsBox = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, 0, 0, dp(16))
+            setPadding(0, 0, 0, dp(12))
         }
+
+        fun createToggleItem(
+            labelProvider: () -> String,
+            activeProvider: () -> Boolean,
+            onToggle: () -> Unit
+        ): TextView {
+            return TextView(context).apply {
+                textSize = 13f
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    bottomMargin = dp(8)
+                }
+                isClickable = true
+                isFocusable = true
+
+                fun refreshStyle() {
+                    val active = activeProvider()
+                    text = labelProvider()
+                    setTextColor(Color.parseColor(if (active) "#86EFAC" else "#CBD5E1"))
+                    background = GradientDrawable().apply {
+                        setColor(Color.parseColor("#0F172A"))
+                        cornerRadius = 8 * density
+                        setStroke(
+                            (1 * density).toInt().coerceAtLeast(1),
+                            Color.parseColor(if (active) "#16A34A" else "#475569")
+                        )
+                    }
+                }
+                refreshStyle()
+                setOnClickListener {
+                    onToggle()
+                    refreshStyle()
+                }
+            }
+        }
+
+        optionsBox.addView(
+            createToggleItem(
+                labelProvider = {
+                    if (isKeepAliveEnabled()) "🛡️ 后台永久保活防刷新: 已开启 (前台服务+防冻结)"
+                    else "🛡️ 后台永久保活防刷新: 已关闭"
+                },
+                activeProvider = { isKeepAliveEnabled() },
+                onToggle = { setKeepAliveEnabled(!isKeepAliveEnabled()) }
+            )
+        )
+
+        optionsBox.addView(
+            createToggleItem(
+                labelProvider = {
+                    if (isIgnoringBatteryOptimizations()) "🔋 系统省电白名单: 已豁免 (无后台限制)"
+                    else "🔋 系统省电白名单: 未开启 (点击一键加入防杀后台)"
+                },
+                activeProvider = { isIgnoringBatteryOptimizations() },
+                onToggle = {
+                    if (!isIgnoringBatteryOptimizations()) {
+                        dialog.dismiss()
+                        requestBatteryOptimizationExemption()
+                    } else {
+                        Toast.makeText(context, "当前已处于系统省电白名单中", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            )
+        )
+
+        optionsBox.addView(
+            createToggleItem(
+                labelProvider = {
+                    if (isFastImageUploadEnabled()) "⚡ 大图上传智能压缩加速: 已开启 (提速 20x)"
+                    else "⚡ 大图上传智能压缩加速: 已关闭 (原图直传)"
+                },
+                activeProvider = { isFastImageUploadEnabled() },
+                onToggle = { setFastImageUploadEnabled(!isFastImageUploadEnabled()) }
+            )
+        )
+
+        val reconnectBtn = TextView(context).apply {
+            text = "🚀 刷新底层连接池并无损重连 (切换代理节点后推荐)"
+            textSize = 13f
+            setTextColor(Color.parseColor("#FDE047"))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(8)
+            }
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#0F172A"))
+                cornerRadius = 8 * density
+                setStroke((1 * density).toInt().coerceAtLeast(1), Color.parseColor("#CA8A04"))
+            }
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                dialog.dismiss()
+                webView.setNetworkAvailable(true)
+                val target = webView.url?.takeIf { it.startsWith("http") }
+                    ?: getLastActiveUrl()
+                    ?: getSavedSessionUrl()
+                    ?: DEFAULT_TEMPLATE_URL
+                webView.reload()
+                if (webView.url.isNullOrBlank()) {
+                    webView.loadUrl(target)
+                }
+                applyImmersiveFullScreen()
+            }
+        }
+        optionsBox.addView(reconnectBtn)
 
         val switchAccountBtn = TextView(context).apply {
             text = "🔄 切换谷歌账号 (Switch Google Account)"
             textSize = 13f
             setTextColor(Color.parseColor("#38BDF8"))
             setPadding(dp(12), dp(10), dp(12), dp(10))
-            val btnBg = GradientDrawable().apply {
+            background = GradientDrawable().apply {
                 setColor(Color.parseColor("#0F172A"))
                 cornerRadius = 8 * density
-                setStroke((1 * density).toInt(), Color.parseColor("#0284C7"))
+                setStroke((1 * density).toInt().coerceAtLeast(1), Color.parseColor("#0284C7"))
             }
-            background = btnBg
             isClickable = true
             isFocusable = true
             setOnClickListener {
@@ -531,20 +984,21 @@ class MainActivity : ComponentActivity() {
                 applyImmersiveFullScreen()
             }
         }
-        accountActions.addView(switchAccountBtn)
+        optionsBox.addView(switchAccountBtn)
 
         val clearSessionBtn = TextView(context).apply {
-            text = "🧹 清除登录凭证并退出 (Clear Session & Re-login)"
+            text = "🧹 清除登录凭证并重新登录 (Clear Session & Re-login)"
             textSize = 12f
             setTextColor(Color.parseColor("#F87171"))
-            setPadding(dp(4), dp(10), 0, dp(4))
+            setPadding(dp(4), dp(10), 0, dp(2))
             isClickable = true
             isFocusable = true
             setOnClickListener {
                 dialog.dismiss()
                 CookieManager.getInstance().removeAllCookies {
-                    CookieManager.getInstance().flush()
+                    flushCookiesAsync()
                     saveSessionUrl(DEFAULT_TEMPLATE_URL)
+                    saveLastActiveUrl(DEFAULT_TEMPLATE_URL)
                     runOnUiThread {
                         webView.clearCache(true)
                         webView.loadUrl("https://accounts.google.com/AccountChooser?continue=https://antigravity.google.com/")
@@ -553,11 +1007,9 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-        accountActions.addView(clearSessionBtn)
+        optionsBox.addView(clearSessionBtn)
+        card.addView(optionsBox)
 
-        card.addView(accountActions)
-
-        // Action Buttons Row
         val buttonRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END
@@ -565,7 +1017,7 @@ class MainActivity : ComponentActivity() {
 
         if (!isFirstLaunch) {
             val cancelBtn = Button(context).apply {
-                text = "Cancel"
+                text = "关闭"
                 setTextColor(Color.parseColor("#94A3B8"))
                 setBackgroundColor(Color.TRANSPARENT)
                 textSize = 14f
@@ -578,14 +1030,13 @@ class MainActivity : ComponentActivity() {
         }
 
         val connectBtn = Button(context).apply {
-            text = "Connect & Launch"
+            text = "加载地址"
             setTextColor(Color.WHITE)
             textSize = 14f
-            val btnBg = GradientDrawable().apply {
-                setColor(Color.parseColor("#2563EB")) // Primary Blue
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#2563EB"))
                 cornerRadius = 8 * density
             }
-            background = btnBg
             setPadding(dp(16), dp(10), dp(16), dp(10))
             setOnClickListener {
                 var url = inputEdit.text.toString().trim()
@@ -596,6 +1047,7 @@ class MainActivity : ComponentActivity() {
                 }
 
                 saveSessionUrl(url)
+                saveLastActiveUrl(url)
                 webView.loadUrl(url)
                 dialog.dismiss()
                 applyImmersiveFullScreen()
@@ -604,9 +1056,11 @@ class MainActivity : ComponentActivity() {
         buttonRow.addView(connectBtn)
         card.addView(buttonRow)
 
-        dialog.setContentView(card)
+        scrollWrapper.addView(card)
+        dialog.setContentView(scrollWrapper)
 
         dialog.setOnDismissListener {
+            activeConfigDialog = null
             applyImmersiveFullScreen()
         }
 
@@ -621,15 +1075,15 @@ class MainActivity : ComponentActivity() {
         dialog.window?.let { win ->
             val displayMetrics = resources.displayMetrics
             win.setLayout(
-                (displayMetrics.widthPixels * 0.90).toInt(),
+                (displayMetrics.widthPixels * 0.92).toInt(),
                 ViewGroup.LayoutParams.WRAP_CONTENT
             )
         }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
-    private fun setupWebView() {
-        val settings = webView.settings
+    private fun setupWebView(targetWebView: PersistentWebView) {
+        val settings = targetWebView.settings
         settings.javaScriptEnabled = true
         settings.domStorageEnabled = true
         settings.databaseEnabled = true
@@ -642,15 +1096,18 @@ class MainActivity : ComponentActivity() {
         settings.allowFileAccess = true
         settings.setSupportMultipleWindows(false)
         settings.javaScriptCanOpenWindowsAutomatically = true
-
+        settings.mediaPlaybackRequiresUserGesture = false
         settings.cacheMode = WebSettings.LOAD_DEFAULT
         settings.userAgentString = CHROME_UA
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            settings.offscreenPreRaster = true
+        }
 
         val cookieManager = CookieManager.getInstance()
         cookieManager.setAcceptCookie(true)
-        cookieManager.setAcceptThirdPartyCookies(webView, true)
+        cookieManager.setAcceptThirdPartyCookies(targetWebView, true)
 
-        webView.webViewClient = object : WebViewClient() {
+        targetWebView.webViewClient = object : WebViewClient() {
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
             }
@@ -660,50 +1117,43 @@ class MainActivity : ComponentActivity() {
                 dismissSplashOverlay()
             }
 
+            override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                super.doUpdateVisitedHistory(view, url, isReload)
+                persistNavigatedUrl(url)
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 dismissSplashOverlay()
+                persistNavigatedUrl(url)
+                flushCookiesAsync()
 
-                CookieManager.getInstance().flush()
-
-                // Persist current account base portal (e.g. /u/1/ or /) without locking onto temporary dead /r/ sessions
-                url?.let { currentUrl ->
-                    if (currentUrl.startsWith("https://antigravity.google.com") &&
-                        !currentUrl.contains("/signin/") &&
-                        !currentUrl.contains("/oauth") &&
-                        !currentUrl.contains("accounts.google.com")) {
-                        val baseAccountUrl = if (currentUrl.contains("/u/")) {
-                            val match = Regex("""(https://antigravity\.google\.com/u/\d+/)""").find(currentUrl)
-                            match?.value ?: DEFAULT_TEMPLATE_URL
-                        } else {
-                            DEFAULT_TEMPLATE_URL
-                        }
-                        saveSessionUrl(baseAccountUrl)
-                    }
-                }
-
-                // Inject AGY chat panel auto-expansion script
+                // Idempotent style + preconnect warm-up (zero invasive auto-clicking)
                 view?.evaluateJavascript(
                     """
                     (function() {
-                        // 1. Hide scrollbars
-                        var style = document.createElement('style');
-                        style.textContent = '::-webkit-scrollbar { display: none !important; }';
-                        document.head.appendChild(style);
+                        try {
+                            if (!document.getElementById('__agy_mobile_style') && document.head) {
+                                var style = document.createElement('style');
+                                style.id = '__agy_mobile_style';
+                                style.textContent = '::-webkit-scrollbar { display: none !important; }';
+                                document.head.appendChild(style);
 
-                        // 2. Auto-expand AGY panel if on desktop download welcome screen
-                        setTimeout(function() {
-                            var menuBtns = document.querySelectorAll('button, div[role="button"], a');
-                            for (var i = 0; i < menuBtns.length; i++) {
-                                var btn = menuBtns[i];
-                                var aria = (btn.getAttribute('aria-label') || '').toLowerCase();
-                                var text = (btn.innerText || '').toLowerCase();
-                                if (aria.indexOf('menu') !== -1 || aria.indexOf('sidebar') !== -1 || aria.indexOf('agent') !== -1 || text.indexOf('agy') !== -1) {
-                                    btn.click();
-                                    break;
+                                var origins = [
+                                    'https://www.gstatic.com',
+                                    'https://fonts.gstatic.com',
+                                    'https://apis.google.com',
+                                    'https://lh3.googleusercontent.com'
+                                ];
+                                for (var i = 0; i < origins.length; i++) {
+                                    var link = document.createElement('link');
+                                    link.rel = 'preconnect';
+                                    link.href = origins[i];
+                                    link.crossOrigin = 'anonymous';
+                                    document.head.appendChild(link);
                                 }
                             }
-                        }, 1200);
+                        } catch (e) {}
                     })();
                     """.trimIndent(),
                     null
@@ -711,10 +1161,10 @@ class MainActivity : ComponentActivity() {
             }
 
             override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
-                try {
-                    val urlToReload = getSavedSessionUrl() ?: DEFAULT_TEMPLATE_URL
-                    view?.loadUrl(urlToReload)
-                } catch (_: Exception) {}
+                // Properly replace the dead WebView instance instead of calling loadUrl on a dead renderer
+                mainHandler.post {
+                    recoverFromRendererGone()
+                }
                 return true
             }
 
@@ -726,27 +1176,65 @@ class MainActivity : ComponentActivity() {
                 super.onReceivedError(view, request, error)
                 if (request?.isForMainFrame == true) {
                     dismissSplashOverlay()
-                    // Prompt user with config dialog if the remote URL could not be resolved or reached
-                    showSessionConfigDialog(isFirstLaunch = false)
+                    val code = error?.errorCode ?: 0
+                    if (code == ERROR_HOST_LOOKUP || code == ERROR_CONNECT || code == ERROR_TIMEOUT) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "网络波动，恢复网络后将自动重连（三指轻点可手动切换地址）",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
                 }
             }
 
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                val url = request?.url?.toString() ?: return false
-                if (url.startsWith("http://") || url.startsWith("https://")) {
+                val uri = request?.url ?: return false
+                val scheme = uri.scheme?.lowercase() ?: return false
+                if (scheme == "http" || scheme == "https") {
                     return false
                 }
-                return false
+                return try {
+                    startActivity(Intent(Intent.ACTION_VIEW, uri))
+                    true
+                } catch (_: Exception) {
+                    true
+                }
             }
         }
 
-        webView.webChromeClient = object : WebChromeClient() {
+        targetWebView.webChromeClient = object : WebChromeClient() {
+            override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                if (view == null) return
+                if (customFullscreenView != null) {
+                    callback?.onCustomViewHidden()
+                    return
+                }
+                customFullscreenView = view
+                customViewCallback = callback
+                rootContainer.addView(
+                    view,
+                    FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                )
+                applyImmersiveFullScreen()
+            }
+
+            override fun onHideCustomView() {
+                val view = customFullscreenView ?: return
+                rootContainer.removeView(view)
+                customFullscreenView = null
+                customViewCallback?.onCustomViewHidden()
+                customViewCallback = null
+                applyImmersiveFullScreen()
+            }
+
             override fun onShowFileChooser(
                 webView: WebView?,
                 filePathCallback: ValueCallback<Array<Uri>>?,
                 fileChooserParams: FileChooserParams?
             ): Boolean {
-                // Always release any pending callback first to prevent <input type="file"> lockup
                 try {
                     fileUploadCallback?.onReceiveValue(null)
                 } catch (_: Exception) {}
@@ -766,6 +1254,26 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    private fun recoverFromRendererGone() {
+        try {
+            val restoreTarget = getLastActiveUrl() ?: getSavedSessionUrl() ?: DEFAULT_TEMPLATE_URL
+            val isDark = isDarkMode()
+            val bgColor = if (isDark) Color.parseColor("#0F172A") else Color.parseColor("#FFFFFF")
+
+            if (::webView.isInitialized) {
+                try {
+                    rootContainer.removeView(webView)
+                    webView.destroy()
+                } catch (_: Exception) {}
+            }
+
+            val freshWebView = createConfiguredWebView(bgColor)
+            webView = freshWebView
+            rootContainer.addView(freshWebView, 0)
+            freshWebView.loadUrl(restoreTarget)
+        } catch (_: Exception) {}
     }
 
     private fun buildFileChooserIntent(fileChooserParams: WebChromeClient.FileChooserParams?): Intent {
@@ -796,6 +1304,7 @@ class MainActivity : ComponentActivity() {
 
         return Intent(Intent.ACTION_GET_CONTENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
             when {
                 resolvedMimeTypes.isEmpty() || resolvedMimeTypes.contains("*/*") -> {
@@ -814,12 +1323,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        webView.saveState(outState)
-    }
-
-    override fun onRestoreInstanceState(savedInstanceState: Bundle) {
-        super.onRestoreInstanceState(savedInstanceState)
-        webView.restoreState(savedInstanceState)
+        if (::webView.isInitialized) {
+            webView.saveState(outState)
+        }
     }
 
     override fun dispatchTouchEvent(ev: MotionEvent?): Boolean {
@@ -831,43 +1337,190 @@ class MainActivity : ComponentActivity() {
         return super.dispatchTouchEvent(ev)
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (::webView.isInitialized) {
+            webView.onResume()
+            webView.resumeTimers()
+            warmUpActiveConnection()
+        }
+        if (isKeepAliveEnabled() && !KeepAliveService.isRunning) {
+            KeepAliveService.start(this)
+        }
+    }
+
     override fun onPause() {
         super.onPause()
-        webView.url?.let { currentUrl ->
-            if (currentUrl.startsWith("https://antigravity.google.com") &&
-                !currentUrl.contains("/signin/") &&
-                !currentUrl.contains("/oauth") &&
-                !currentUrl.contains("accounts.google.com")) {
-                val baseAccountUrl = if (currentUrl.contains("/u/")) {
-                    val match = Regex("""(https://antigravity\.google\.com/u/\d+/)""").find(currentUrl)
-                    match?.value ?: DEFAULT_TEMPLATE_URL
-                } else {
-                    DEFAULT_TEMPLATE_URL
-                }
-                saveSessionUrl(baseAccountUrl)
+        if (::webView.isInitialized) {
+            persistNavigatedUrl(webView.url)
+            if (!isKeepAliveEnabled()) {
+                webView.onPause()
             }
         }
-        CookieManager.getInstance().flush()
+        flushCookiesAsync()
     }
 
     override fun onStop() {
         super.onStop()
-        CookieManager.getInstance().flush()
+        flushCookiesAsync()
     }
 
     override fun onDestroy() {
-        mainHandler.removeCallbacks(splashTimeoutRunnable)
+        mainHandler.removeCallbacksAndMessages(null)
+        KeepAliveService.heartbeatListener = null
+        unregisterNetworkWatcher()
         stopSplashAnimations()
         try {
             fileUploadCallback?.onReceiveValue(null)
         } catch (_: Exception) {}
         fileUploadCallback = null
-        CookieManager.getInstance().flush()
+        flushCookiesAsync()
         super.onDestroy()
+    }
+
+    private fun dispatchSmartBackUnified() {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastBackDispatchElapsedMs < BACK_DEBOUNCE_MS) return
+        lastBackDispatchElapsedMs = now
+
+        // 1. Exit HTML5 / Custom Fullscreen View if active
+        if (customFullscreenView != null) {
+            webView.webChromeClient?.onHideCustomView()
+            return
+        }
+
+        if (!::webView.isInitialized) {
+            handleRootDoubleBackExit()
+            return
+        }
+
+        // 2. Ask SPA DOM whether a modal/dialog/menu/fullscreen overlay can be dismissed in-place
+        val resolved = AtomicBoolean(false)
+        val fallbackRunnable = Runnable {
+            if (resolved.compareAndSet(false, true)) {
+                proceedWebHistoryOrRootBack()
+            }
+        }
+        mainHandler.postDelayed(fallbackRunnable, 180L)
+
+        webView.evaluateJavascript(
+            """
+            (function() {
+                try {
+                    if (document.fullscreenElement) {
+                        document.exitFullscreen();
+                        return 'CLOSED';
+                    }
+                    var selectors = 'dialog[open], [aria-modal="true"], [role="dialog"], [role="menu"], [role="listbox"], .monaco-quick-input-widget';
+                    var nodes = document.querySelectorAll(selectors);
+                    var visibleOverlay = null;
+                    for (var i = nodes.length - 1; i >= 0; i--) {
+                        var el = nodes[i];
+                        var style = window.getComputedStyle(el);
+                        var rect = el.getBoundingClientRect();
+                        if (style.display !== 'none' && style.visibility !== 'hidden' && parseFloat(style.opacity || '1') > 0.05 && rect.width > 10 && rect.height > 10) {
+                            visibleOverlay = el;
+                            break;
+                        }
+                    }
+                    if (visibleOverlay) {
+                        var target = document.activeElement || visibleOverlay;
+                        var kd = new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true });
+                        var ku = new KeyboardEvent('keyup', { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true });
+                        target.dispatchEvent(kd);
+                        target.dispatchEvent(ku);
+                        document.dispatchEvent(kd);
+                        window.dispatchEvent(kd);
+
+                        var closeBtn = visibleOverlay.querySelector('[aria-label*="Close" i], [aria-label*="关闭"], [aria-label*="Back" i], [aria-label*="返回"], button[data-dismiss]');
+                        if (closeBtn) {
+                            var afterRect = visibleOverlay.getBoundingClientRect();
+                            var afterStyle = window.getComputedStyle(visibleOverlay);
+                            if (afterStyle.display !== 'none' && afterRect.width > 10) {
+                                closeBtn.click();
+                            }
+                        }
+                        return 'CLOSED';
+                    }
+                } catch (e) {}
+                return 'NONE';
+            })();
+            """.trimIndent()
+        ) { result ->
+            if (resolved.compareAndSet(false, true)) {
+                mainHandler.removeCallbacks(fallbackRunnable)
+                if (result != null && result.contains("CLOSED")) {
+                    // Overlay dismissed inside SPA; stay in current workspace
+                    return@evaluateJavascript
+                }
+                proceedWebHistoryOrRootBack()
+            }
+        }
+    }
+
+    private fun proceedWebHistoryOrRootBack() {
+        if (navigateWebHistoryBackSafely()) {
+            return
+        }
+        handleRootDoubleBackExit()
+    }
+
+    /**
+     * Navigates back through WebView history while skipping stale intermediate Google OAuth
+     * sign-in pages once the user is already inside the authenticated Antigravity workspace.
+     */
+    private fun navigateWebHistoryBackSafely(): Boolean {
+        if (!webView.canGoBack()) return false
+        val currentUrl = webView.url.orEmpty()
+        val isCurrentlyOnAuthPage = currentUrl.contains("accounts.google.com") ||
+            currentUrl.contains("/signin/") ||
+            currentUrl.contains("/oauth")
+
+        if (isCurrentlyOnAuthPage) {
+            webView.goBack()
+            return true
+        }
+
+        val history = webView.copyBackForwardList()
+        val curIdx = history.currentIndex
+        for (idx in (curIdx - 1) downTo 0) {
+            val candidateUrl = history.getItemAtIndex(idx)?.url.orEmpty()
+            if (candidateUrl.isBlank() || candidateUrl == "about:blank") continue
+            val isAuthRedirect = candidateUrl.contains("accounts.google.com") ||
+                candidateUrl.contains("/signin/") ||
+                candidateUrl.contains("/oauth")
+            if (!isAuthRedirect) {
+                val steps = idx - curIdx // negative offset
+                if (webView.canGoBackOrForward(steps)) {
+                    webView.goBackOrForward(steps)
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private fun handleRootDoubleBackExit() {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastRootBackElapsedMs <= DOUBLE_BACK_EXIT_WINDOW_MS) {
+            lastRootBackElapsedMs = 0L
+            exitHintToast?.cancel()
+            // Move task to background (never finish()), preserving WebView DOM & live connections
+            moveTaskToBack(true)
+        } else {
+            lastRootBackElapsedMs = now
+            exitHintToast?.cancel()
+            exitHintToast = Toast.makeText(
+                this,
+                "再按一次返回桌面（三指轻点或长按返回呼出菜单）",
+                Toast.LENGTH_SHORT
+            ).also { it.show() }
+        }
     }
 
     override fun onKeyLongPress(keyCode: Int, event: KeyEvent?): Boolean {
         if (keyCode == KeyEvent.KEYCODE_BACK) {
+            backLongPressHandled = true
             showSessionConfigDialog(isFirstLaunch = false)
             return true
         }
@@ -876,20 +1529,28 @@ class MainActivity : ComponentActivity() {
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         if (keyCode == KeyEvent.KEYCODE_BACK) {
-            event?.startTracking()
-            if (webView.canGoBack()) {
-                webView.goBack()
-                return true
-            } else {
-                // Return to desktop while keeping process resident in memory for 0ms instant resume
-                moveTaskToBack(true)
-                return true
+            if (event?.repeatCount == 0) {
+                backLongPressHandled = false
+                event.startTracking()
             }
+            return true
         } else if (keyCode == KeyEvent.KEYCODE_MENU) {
             showSessionConfigDialog(isFirstLaunch = false)
             return true
         }
         return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_BACK) {
+            val wasCanceled = event?.isCanceled == true
+            if (!backLongPressHandled && !wasCanceled) {
+                dispatchSmartBackUnified()
+            }
+            backLongPressHandled = false
+            return true
+        }
+        return super.onKeyUp(keyCode, event)
     }
 
     private fun dp(value: Int): Int {

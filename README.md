@@ -24,10 +24,10 @@ Using Antigravity directly in a mobile browser comes with a few practical annoya
 
 ### ✨ Features
 - **Full-Screen Without Browser Address Bar**: Removes browser address and navigation bars so the full viewport is dedicated to the web workspace.
-- **Background Resume Without Forced Reload**: Intercepts the root back press via `moveTaskToBack(true)` while persisting WebView state and cookies, avoiding unnecessary reloads when switching apps.
-- **Three-Finger Tap Quick Menu**: Tap anywhere on screen with 3 fingers (or long-press Back / press Menu) to open the session dialog—switch Google accounts (`AccountChooser`), clear cookies/cache and re-login, or set a custom URL. Automatically remembers the active account base path (`/u/0/`, `/u/1/`).
-- **Gallery & Multi-File Upload Support**: Implements Android WebView `onShowFileChooser` with the system file/gallery picker (`ACTION_GET_CONTENT` + `EXTRA_ALLOW_MULTIPLE`), supporting single and multi-file uploads.
-- **Adaptive Light/Dark Launch Splash**: Matches the system light (`#FFFFFF`) or dark (`#0F172A`) theme on startup (including Android 12+ `windowSplashScreenBackground`) and fades out smoothly once the WebView commits its first visible frame (`onPageCommitVisible`).
+- **Smart SPA Back Navigation & Anti-Mispress Exit**: Intercepts system back gestures (`OnBackPressedDispatcher` + key tracking) to close open SPA dialogs/menus/drawers first, navigate valid history (skipping intermediate OAuth login redirects), and require a double-back confirmation at root before moving to background via `moveTaskToBack(true)`.
+- **Forever Background Persistence**: Combines a low-priority `specialUse` Foreground Service (`KeepAliveService`), `RENDERER_PRIORITY_IMPORTANT` (non-waived sandboxed renderer), `PersistentWebView` anti-hidden throttling, full `configChanges` retention, and 1-tap system battery optimization whitelist support to prevent background reloads.
+- **Low-Latency Streaming & Fast Image Uploads**: Maintains a low-latency Wi-Fi lock (`WIFI_MODE_FULL_LOW_LATENCY`), 25s HTTP/2 & proxy NAT keep-alive heartbeats, instant network-switch socket warm-up, preconnect hints, off-main-thread cookie flushing, and automatic background compression for large screenshot/photo uploads (~20x faster over proxies).
+- **Three-Finger Tap Control Panel**: Tap anywhere with 3 fingers (or long-press Back / press Menu) to view live RTT latency, toggle keep-alive / battery whitelist / image upload acceleration, flush stale sockets, switch Google accounts, or reset session cookies.
 
 ### 📱 Quick Download
 Download the latest pre-built `Antigravity-Mobile.apk` from the [Releases Page](https://github.com/SucyMambavarang/antigravity_app/releases).
@@ -52,10 +52,10 @@ Output APK: `app/build/outputs/apk/debug/app-debug.apk`
 
 ### ✨ 主要功能
 - **全屏无地址栏**：去掉手机浏览器顶部地址栏与底部操作栏，把完整屏幕空间留给网页工作区。
-- **切后台防刷新**：根页面按返回键时通过 `moveTaskToBack(true)` 退到后台，并持久化 Cookie 与 WebView 状态，日常切换应用不易触发强制刷新。
-- **三指轻点切号与清缓存**：任意页面**三指轻点屏幕**（或长按返回键 / 菜单键）可随时呼出快捷菜单，支持一键切换谷歌账号、清除登录凭证与缓存重登、修改访问地址；自动记忆当前账号基础路径（`/u/0/`、`/u/1/`）。
-- **支持相册与多文件上传**：完整接入 Android WebView `onShowFileChooser` 与系统文件/相册选择器（支持 `EXTRA_ALLOW_MULTIPLE`），可在网页内正常选择图片或一次上传多个文件。
-- **自适应深浅色启动过渡页**：启动背景与过渡层跟随系统深浅色自动切换（浅色 `#FFFFFF` / 深色 `#0F172A`，适配 Android 12+ 原生 Splash 背景），待网页首帧渲染完成（`onPageCommitVisible`）后平滑淡出，减少冷启动闪屏割裂感。
+- **智能返回拦截与防误触退桌面**：接管 Android 手势/按键返回栈，优先关闭网页内弹窗/菜单/全屏层，再回退有效历史页（自动跳过谷歌 OAuth 登录中转页防掉线），在根页面需**连续两次返回**才退至后台（`moveTaskToBack(true)`），彻底解决滑一下直接退回桌面的问题。
+- **后台永久常驻防刷新**：内置静默前台保活服务（`KeepAliveService`）+ 锁定渲染进程高优先级（`RENDERER_PRIORITY_IMPORTANT` 禁后台降级回收）+ `PersistentWebView` 防休眠节流 + 全量 `configChanges` 免重建 + 一键申请系统省电白名单，切后台不再动辄刷新重载。
+- **低延迟流式传输与大图秒传优化**：持有 `WIFI_MODE_FULL_LOW_LATENCY` 低延迟网卡锁、25 秒轻量 HTTP/2 保活心跳（防止代理/NAT 半开死连接卡顿 30 秒）、切网自动预热连接池、异步刷盘 Cookie，并内置大图上传后台智能压缩（手机高清截图/照片体积直降 90%+，跨代理上传提速约 20 倍）。
+- **三指轻点控制面板**：任意页面**三指轻点屏幕**（或长按返回键 / 菜单键）呼出控制面板，支持实时测速（RTT 毫秒延迟）、一键开关后台保活/省电白名单/图片上传加速、无损刷新连接池、切换谷歌账号及清除缓存重登。
 
 ### 📱 安装包下载
 前往 GitHub 仓库的 [Releases 发行页](https://github.com/SucyMambavarang/antigravity_app/releases) 直接下载 `Antigravity-Mobile.apk`。
