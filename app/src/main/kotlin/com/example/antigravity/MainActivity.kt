@@ -98,9 +98,20 @@ class MainActivity : ComponentActivity() {
         dismissSplashOverlay()
     }
 
+    private var pollTickCounter = 0
+
     private val linkMonitorRunnable = object : Runnable {
         override fun run() {
             pollAndApplySeamlessLink()
+            pollTickCounter++
+            // Every ~30s check PC Local Bridge for instant OTA push; every ~15min check GitHub fallback
+            if (pollTickCounter % 10 == 2) {
+                OtaUpdateManager.checkForUpdateAsync(
+                    this@MainActivity,
+                    manualTrigger = false,
+                    checkGithubFallback = (pollTickCounter % 300 == 2)
+                )
+            }
             mainHandler.postDelayed(this, LINK_MONITOR_INTERVAL_MS)
         }
     }
@@ -1087,6 +1098,37 @@ class MainActivity : ComponentActivity() {
             )
         )
 
+        val checkOtaBtn = TextView(context).apply {
+            val curVer = OtaUpdateManager.getInstalledVersionName(context)
+            text = "⬇️ 检查并拉取最新更新 (当前 v$curVer · 电脑改完自动推送)"
+            textSize = 12.5f
+            setTextColor(Color.parseColor("#4ADE80"))
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(6)
+            }
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#0F172A"))
+                cornerRadius = 8 * density
+                setStroke((1 * density).toInt().coerceAtLeast(1), Color.parseColor("#16A34A"))
+            }
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                dialog.dismiss()
+                OtaUpdateManager.checkForUpdateAsync(
+                    this@MainActivity,
+                    manualTrigger = true,
+                    checkGithubFallback = true
+                )
+                applyImmersiveFullScreen()
+            }
+        }
+        optionsBox.addView(checkOtaBtn)
+
         val switchAccountBtn = TextView(context).apply {
             text = "🔄 切换谷歌账号 (Switch Google Account)"
             textSize = 12.5f
@@ -1487,12 +1529,14 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        OtaUpdateManager.onActivityResumeCheckPendingInstall(this)
         if (::webView.isInitialized) {
             webView.onResume()
             webView.resumeTimers()
             pollAndApplySeamlessLink()
             warmUpActiveConnection()
         }
+        OtaUpdateManager.checkForUpdateAsync(this, manualTrigger = false, checkGithubFallback = false)
         mainHandler.removeCallbacks(linkMonitorRunnable)
         mainHandler.postDelayed(linkMonitorRunnable, LINK_MONITOR_INTERVAL_MS)
         if (isKeepAliveEnabled() && !KeepAliveService.isRunning) {

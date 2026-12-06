@@ -3,4 +3,7 @@
     <cache-path
         name="upload_opt"
         path="upload_opt/" />
+    <cache-path
+        name="ota_apk"
+        path="ota_apk/" />
 </paths>
