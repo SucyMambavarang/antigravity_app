@@ -193,6 +193,10 @@ object LocalDiscoveryManager {
             )
     }
 
+    fun discoverViaUdpQuick(context: Context, timeoutMs: Int = 180): List<String> {
+        return discoverViaUdpBroadcast(context, timeoutMs)
+    }
+
     private fun discoverViaUdpBroadcast(context: Context, timeoutMs: Int): List<String> {
         val discoveredUrls = LinkedHashSet<String>()
         val wifiNet = findPhysicalWifiOrLanNetwork(context)

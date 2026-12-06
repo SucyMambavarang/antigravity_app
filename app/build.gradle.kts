@@ -11,8 +11,8 @@ android {
     applicationId = "com.google.antigravity.mobile"
     minSdk = 24
     targetSdk = 34
-    versionCode = 4
-    versionName = "1.4.0"
+    versionCode = 5
+    versionName = "1.5.0"
   }
 
   buildTypes {
@@ -82,6 +82,7 @@ dependencies {
   implementation(libs.androidx.navigation3.runtime)
   implementation(libs.androidx.lifecycle.viewmodel.navigation3)
 
-  // Chrome Custom Tabs (for Google Account Chooser & Seamless Auth)
+  // Chrome Custom Tabs & WebView ProxyController
   implementation("androidx.browser:browser:1.8.0")
+  implementation("androidx.webkit:webkit:1.12.1")
 }
