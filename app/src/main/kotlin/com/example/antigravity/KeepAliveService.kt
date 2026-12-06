@@ -16,7 +16,9 @@ import android.os.Looper
 import android.os.PowerManager
 import android.webkit.CookieManager
 import androidx.core.app.NotificationCompat
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 
 /**
  * Persistent foreground service that elevates process adj priority (PERCEPTIBLE_APP_ADJ)
@@ -39,6 +41,22 @@ class KeepAliveService : Service() {
 
         @Volatile
         var heartbeatListener: (() -> Unit)? = null
+
+        internal fun executeOnExecutorSafely(executor: ExecutorService, task: () -> Unit): Boolean {
+            if (executor.isShutdown || executor.isTerminated) return false
+            return try {
+                executor.execute(task)
+                true
+            } catch (_: RejectedExecutionException) {
+                false
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        internal fun setRunningForTest(running: Boolean) {
+            isRunning = running
+        }
 
         fun start(context: Context) {
             try {
@@ -65,22 +83,31 @@ class KeepAliveService : Service() {
         }
     }
 
+    @Volatile
+    private var destroyed = false
     private val mainHandler = Handler(Looper.getMainLooper())
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private var wifiLock: WifiManager.WifiLock? = null
     private var pulseWakeLock: PowerManager.WakeLock? = null
 
+    private fun flushCookiesSafely() {
+        if (destroyed) return
+        executeOnExecutorSafely(ioExecutor) {
+            try {
+                CookieManager.getInstance().flush()
+            } catch (_: Exception) {}
+        }
+    }
+
     private val heartbeatRunnable = object : Runnable {
         override fun run() {
-            if (!isRunning) return
+            if (!isRunning || destroyed || ioExecutor.isShutdown) return
             acquireBriefWakePulse()
             heartbeatListener?.invoke()
-            ioExecutor.execute {
-                try {
-                    CookieManager.getInstance().flush()
-                } catch (_: Exception) {}
+            flushCookiesSafely()
+            if (isRunning && !destroyed) {
+                mainHandler.postDelayed(this, HEARTBEAT_INTERVAL_MS)
             }
-            mainHandler.postDelayed(this, HEARTBEAT_INTERVAL_MS)
         }
     }
 
@@ -108,15 +135,12 @@ class KeepAliveService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        ioExecutor.execute {
-            try {
-                CookieManager.getInstance().flush()
-            } catch (_: Exception) {}
-        }
+        flushCookiesSafely()
         super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {
+        destroyed = true
         isRunning = false
         mainHandler.removeCallbacks(heartbeatRunnable)
         releaseLocks()

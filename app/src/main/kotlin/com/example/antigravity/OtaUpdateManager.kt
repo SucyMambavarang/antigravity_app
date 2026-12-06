@@ -14,11 +14,14 @@ import android.widget.Toast
 import androidx.core.content.FileProvider
 import org.json.JSONObject
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.Proxy
 import java.net.URL
+import java.security.MessageDigest
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -35,13 +38,23 @@ object OtaUpdateManager {
     private const val OTA_DIR = "ota_apk"
     private const val PREFS_NAME = "antigravity_prefs"
     private const val KEY_PROMPTED_VER = "last_ota_prompted_version_code"
+    private const val KEY_GITHUB_PROMPTED_TAG = "last_ota_github_prompted_tag"
+    private const val MIN_VALID_APK_BYTES = 100_000L
 
     private val ioExecutor = Executors.newSingleThreadExecutor()
-    private val mainHandler = Handler(Looper.getMainLooper())
+    private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
     private val checkingOrDownloading = AtomicBoolean(false)
 
     @Volatile
     private var pendingApkFileToInstall: File? = null
+
+    private fun postToastIfAlive(activity: Activity, message: String, duration: Int) {
+        mainHandler.post {
+            if (!activity.isFinishing && !activity.isDestroyed) {
+                Toast.makeText(activity, message, duration).show()
+            }
+        }
+    }
 
     fun getInstalledVersionCode(context: Context): Long {
         return try {
@@ -78,6 +91,7 @@ object OtaUpdateManager {
      * Resumes pending APK installation if the user just returned from granting "Install unknown apps".
      */
     fun onActivityResumeCheckPendingInstall(activity: Activity) {
+        if (activity.isFinishing || activity.isDestroyed) return
         val pending = pendingApkFileToInstall ?: return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
             activity.packageManager.canRequestPackageInstalls() &&
@@ -96,116 +110,217 @@ object OtaUpdateManager {
         manualTrigger: Boolean = false,
         checkGithubFallback: Boolean = false
     ) {
+        if (activity.isFinishing || activity.isDestroyed) return
         if (!checkingOrDownloading.compareAndSet(false, true)) return
         val appCtx = activity.applicationContext
         val installedCode = getInstalledVersionCode(appCtx)
         val installedName = getInstalledVersionName(appCtx)
 
-        ioExecutor.execute {
-            try {
-                // 1. Check active PC Local Bridge (`127.0.0.1:8765` or Wi-Fi LAN IP)
-                val snap = LocalChannelMultiplexer.currentSnapshot
-                val bridgeHost = when (snap.kind) {
-                    LinkKind.WIRED -> "127.0.0.1"
-                    LinkKind.WIRELESS, LinkKind.REMOTE_LAN -> snap.endpointHost
-                    else -> null
-                }
-
-                if (!bridgeHost.isNullOrBlank()) {
-                    val wifiNet = if (snap.kind == LinkKind.WIRELESS) {
-                        LocalChannelMultiplexer.findPhysicalWifiNetwork(appCtx)
-                    } else {
-                        null
+        val submitted = try {
+            ioExecutor.execute {
+                var updateDownloadFailed = false
+                try {
+                    // 1. Check active PC Local Bridge (`127.0.0.1:8765` or Wi-Fi/Remote LAN IP)
+                    val snap = LocalChannelMultiplexer.currentSnapshot
+                    val bridgeHost = when (snap.kind) {
+                        LinkKind.WIRED -> "127.0.0.1"
+                        LinkKind.WIRELESS, LinkKind.REMOTE_LAN -> snap.bridgeHost
+                        else -> null
                     }
-                    val bridgeUpdate = queryLocalBridgeUpdate(wifiNet, bridgeHost)
-                    if (bridgeUpdate != null && bridgeUpdate.versionCode > installedCode) {
-                        val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                        val lastPrompted = prefs.getLong(KEY_PROMPTED_VER, 0L)
-                        if (manualTrigger || bridgeUpdate.versionCode > lastPrompted) {
-                            prefs.edit().putLong(KEY_PROMPTED_VER, bridgeUpdate.versionCode).apply()
-                            val apkFile = downloadApkToCache(
-                                appCtx,
-                                bridgeUpdate.downloadUrl,
-                                bridgeUpdate.versionName,
-                                wifiNet,
-                                bypassProxy = true
-                            )
-                            if (apkFile != null) {
-                                mainHandler.post {
-                                    if (!activity.isFinishing && !activity.isDestroyed) {
-                                        Toast.makeText(
-                                            activity,
-                                            "🚀 已从电脑极速拉取新版本 v${bridgeUpdate.versionName}，正在覆盖升级（保留登录态）",
-                                            Toast.LENGTH_LONG
-                                        ).show()
-                                        promptOrInstallApk(activity, apkFile)
-                                    }
+                    val bridgePort = snap.bridgePort.takeIf { it in 1..65535 }
+                        ?: LocalDiscoveryManager.DEFAULT_BRIDGE_PORT
+
+                    if (!bridgeHost.isNullOrBlank()) {
+                        val wifiNet = if (shouldBindWifiForOtaHost(bridgeHost)) {
+                            LocalChannelMultiplexer.findPhysicalWifiNetwork(appCtx)
+                        } else {
+                            null
+                        }
+                        var effectiveNet = wifiNet
+                        var bridgeUpdate = queryLocalBridgeUpdate(wifiNet, bridgeHost, bridgePort)
+                        if (bridgeUpdate == null && wifiNet != null) {
+                            effectiveNet = null
+                            bridgeUpdate = queryLocalBridgeUpdate(null, bridgeHost, bridgePort)
+                        }
+                        if (bridgeUpdate != null) {
+                            val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                            val lastPrompted = prefs.getLong(KEY_PROMPTED_VER, 0L)
+                            if (shouldPromptBridgeUpdate(bridgeUpdate.versionCode, installedCode, lastPrompted, manualTrigger)) {
+                                var apkFile = downloadApkToCache(
+                                    appCtx,
+                                    bridgeUpdate.downloadUrl,
+                                    bridgeUpdate.versionName,
+                                    effectiveNet,
+                                    bypassProxy = true,
+                                    expectedSizeBytes = bridgeUpdate.expectedSizeBytes,
+                                    expectedSha256 = bridgeUpdate.expectedSha256
+                                )
+                                if (apkFile == null && effectiveNet != null) {
+                                    apkFile = downloadApkToCache(
+                                        appCtx,
+                                        bridgeUpdate.downloadUrl,
+                                        bridgeUpdate.versionName,
+                                        network = null,
+                                        bypassProxy = true,
+                                        expectedSizeBytes = bridgeUpdate.expectedSizeBytes,
+                                        expectedSha256 = bridgeUpdate.expectedSha256
+                                    )
                                 }
-                                return@execute
+                                if (apkFile != null) {
+                                    prefs.edit().putLong(KEY_PROMPTED_VER, bridgeUpdate.versionCode).apply()
+                                    mainHandler.post {
+                                        if (!activity.isFinishing && !activity.isDestroyed) {
+                                            Toast.makeText(
+                                                activity,
+                                                "🚀 已从电脑极速拉取新版本 v${bridgeUpdate.versionName}，正在覆盖升级（保留登录态）",
+                                                Toast.LENGTH_LONG
+                                            ).show()
+                                            promptOrInstallApk(activity, apkFile)
+                                        }
+                                    }
+                                    return@execute
+                                } else {
+                                    updateDownloadFailed = true
+                                }
                             }
                         }
                     }
-                }
 
-                // 2. Fallback: Check GitHub Releases Latest
-                if (manualTrigger || checkGithubFallback) {
-                    val ghUpdate = queryGithubLatestRelease(installedName)
-                    if (ghUpdate != null) {
-                        val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                        val lastPrompted = prefs.getLong(KEY_PROMPTED_VER, 0L)
-                        if (manualTrigger || ghUpdate.versionCode > lastPrompted) {
-                            prefs.edit().putLong(KEY_PROMPTED_VER, ghUpdate.versionCode).apply()
-                            mainHandler.post {
-                                Toast.makeText(
+                    // 2. Fallback: Check GitHub Releases Latest
+                    if (manualTrigger || checkGithubFallback) {
+                        val ghUpdate = queryGithubLatestRelease(installedName)
+                        if (ghUpdate != null) {
+                            val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                            val lastGithubTag = prefs.getString(KEY_GITHUB_PROMPTED_TAG, null)
+                            if (shouldPromptGithubRelease(installedName, ghUpdate.versionName, lastGithubTag, manualTrigger)) {
+                                postToastIfAlive(
                                     activity,
                                     "⬇️ 发现云端新版本 ${ghUpdate.versionName}，正在后台下载更新...",
                                     Toast.LENGTH_SHORT
-                                ).show()
-                            }
-                            val apkFile = downloadApkToCache(
-                                appCtx,
-                                ghUpdate.downloadUrl,
-                                ghUpdate.versionName,
-                                network = null,
-                                bypassProxy = false
-                            )
-                            if (apkFile != null) {
-                                mainHandler.post {
-                                    if (!activity.isFinishing && !activity.isDestroyed) {
-                                        promptOrInstallApk(activity, apkFile)
+                                )
+                                val apkFile = downloadApkToCache(
+                                    appCtx,
+                                    ghUpdate.downloadUrl,
+                                    ghUpdate.versionName,
+                                    network = null,
+                                    bypassProxy = false,
+                                    expectedSizeBytes = ghUpdate.expectedSizeBytes,
+                                    expectedSha256 = ghUpdate.expectedSha256
+                                )
+                                if (apkFile != null) {
+                                    prefs.edit().putString(KEY_GITHUB_PROMPTED_TAG, ghUpdate.versionName).apply()
+                                    mainHandler.post {
+                                        if (!activity.isFinishing && !activity.isDestroyed) {
+                                            promptOrInstallApk(activity, apkFile)
+                                        }
                                     }
+                                    return@execute
+                                } else {
+                                    updateDownloadFailed = true
                                 }
-                                return@execute
                             }
-                        }
-                    } else if (manualTrigger) {
-                        mainHandler.post {
-                            Toast.makeText(activity, "✅ 当前已是最新版本 (v$installedName)", Toast.LENGTH_SHORT).show()
+                        } else if (manualTrigger) {
+                            postToastIfAlive(
+                                activity,
+                                selectManualNoGithubMessage(updateDownloadFailed, installedName),
+                                Toast.LENGTH_SHORT
+                            )
+                            return@execute
                         }
                     }
-                }
-            } catch (_: Exception) {
-                if (manualTrigger) {
-                    mainHandler.post {
-                        Toast.makeText(activity, "检查更新失败，请稍后重试", Toast.LENGTH_SHORT).show()
+
+                    if (manualTrigger && updateDownloadFailed) {
+                        postToastIfAlive(activity, "检查/下载更新失败，请稍后重试", Toast.LENGTH_SHORT)
                     }
+                } catch (_: Exception) {
+                    if (manualTrigger) {
+                        postToastIfAlive(activity, "检查更新失败，请稍后重试", Toast.LENGTH_SHORT)
+                    }
+                } finally {
+                    checkingOrDownloading.set(false)
                 }
-            } finally {
-                checkingOrDownloading.set(false)
             }
+            true
+        } catch (_: RejectedExecutionException) {
+            false
+        } catch (_: Exception) {
+            false
+        }
+        if (!submitted) {
+            checkingOrDownloading.set(false)
         }
     }
 
-    private data class RemoteUpdateInfo(
+    internal fun shouldBindWifiForOtaHost(host: String?): Boolean {
+        return LocalDiscoveryManager.isPrivateOrCgnatIpv4(host)
+    }
+
+    internal fun selectManualNoGithubMessage(updateDownloadFailed: Boolean, installedName: String): String {
+        return if (updateDownloadFailed) {
+            "检查/下载更新失败，请稍后重试"
+        } else {
+            "✅ 当前已是最新版本 (v$installedName)"
+        }
+    }
+
+    internal fun shouldPromptBridgeUpdate(
+        remoteCode: Long,
+        installedCode: Long,
+        lastPromptedCode: Long,
+        manualTrigger: Boolean
+    ): Boolean {
+        if (remoteCode <= installedCode) return false
+        return manualTrigger || remoteCode > lastPromptedCode
+    }
+
+    internal fun shouldPromptGithubRelease(
+        installedName: String,
+        remoteTag: String,
+        lastPromptedTag: String?,
+        manualTrigger: Boolean
+    ): Boolean {
+        val cleanRemote = remoteTag.trim().removePrefix("v").removePrefix("V")
+        if (cleanRemote.isBlank() || !isSemanticVersionNewer(cleanRemote, installedName)) return false
+        if (manualTrigger) return true
+        val cleanLast = lastPromptedTag?.trim()?.removePrefix("v")?.removePrefix("V").orEmpty()
+        if (cleanLast.isEmpty()) return true
+        return isSemanticVersionNewer(cleanRemote, cleanLast)
+    }
+
+    internal data class RemoteUpdateInfo(
         val versionCode: Long,
         val versionName: String,
-        val downloadUrl: String
+        val downloadUrl: String,
+        val expectedSizeBytes: Long = 0L,
+        val expectedSha256: String = ""
     )
 
-    private fun queryLocalBridgeUpdate(network: Network?, host: String): RemoteUpdateInfo? {
+    internal fun parseLocalBridgeUpdateJson(rawJson: String, host: String, port: Int): RemoteUpdateInfo? {
+        val trimmed = rawJson.trim()
+        if (!trimmed.startsWith("{")) return null
+        val latestIdx = trimmed.indexOf("\"latestApk\"")
+        val section = if (latestIdx >= 0) trimmed.substring(latestIdx) else trimmed
+        val availableMatch = Regex(""""available"\s*:\s*(true|false)""").find(section) ?: return null
+        if (availableMatch.groupValues[1] != "true") return null
+        val code = Regex(""""versionCode"\s*:\s*(\d+)""").find(section)?.groupValues?.getOrNull(1)?.toLongOrNull()
+            ?: return null
+        if (code <= 0L) return null
+        val name = Regex(""""versionName"\s*:\s*"([^"]*)"""").find(section)?.groupValues?.getOrNull(1) ?: ""
+        val sizeBytes = Regex(""""sizeBytes"\s*:\s*(\d+)""").find(section)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
+        val sha256 = Regex(""""sha256"\s*:\s*"([A-Fa-f0-9]{64})"""").find(section)?.groupValues?.getOrNull(1) ?: ""
+        return RemoteUpdateInfo(
+            versionCode = code,
+            versionName = name,
+            downloadUrl = "http://$host:$port/api/apk",
+            expectedSizeBytes = sizeBytes,
+            expectedSha256 = sha256
+        )
+    }
+
+    private fun queryLocalBridgeUpdate(network: Network?, host: String, port: Int): RemoteUpdateInfo? {
         var conn: HttpURLConnection? = null
         return try {
-            val url = URL("http://$host:8765/api/update")
+            val url = URL("http://$host:$port/api/update")
             conn = ((network?.openConnection(url, Proxy.NO_PROXY)
                 ?: url.openConnection(Proxy.NO_PROXY)) as HttpURLConnection).apply {
                 requestMethod = "GET"
@@ -214,16 +329,8 @@ object OtaUpdateManager {
                 useCaches = false
             }
             if (conn.responseCode == 200) {
-                val json = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
-                val apkObj = json.optJSONObject("latestApk") ?: return null
-                if (!apkObj.optBoolean("available", false)) return null
-                val code = apkObj.optLong("versionCode", 0L)
-                val name = apkObj.optString("versionName", "")
-                if (code > 0L) {
-                    RemoteUpdateInfo(code, name, "http://$host:8765/api/apk")
-                } else {
-                    null
-                }
+                val body = conn.inputStream.bufferedReader().use { it.readText() }
+                parseLocalBridgeUpdateJson(body, host, port)
             } else {
                 null
             }
@@ -258,7 +365,8 @@ object OtaUpdateManager {
                 val dlUrl = asset.optString("browser_download_url", "")
                 if (dlUrl.endsWith(".apk", ignoreCase = true)) {
                     val syntheticCode = semanticToSyntheticCode(tagName)
-                    return RemoteUpdateInfo(syntheticCode, tagName, dlUrl)
+                    val assetSize = asset.optLong("size", 0L).coerceAtLeast(0L)
+                    return RemoteUpdateInfo(syntheticCode, tagName, dlUrl, expectedSizeBytes = assetSize)
                 }
             }
             null
@@ -271,22 +379,61 @@ object OtaUpdateManager {
         }
     }
 
-    private fun isSemanticVersionNewer(remoteVer: String, localVer: String): Boolean {
-        val r = remoteVer.split(".").map { it.toIntOrNull() ?: 0 }
-        val l = localVer.split(".").map { it.toIntOrNull() ?: 0 }
-        for (i in 0 until maxOf(r.size, l.size)) {
-            val rv = r.getOrElse(i) { 0 }
-            val lv = l.getOrElse(i) { 0 }
+    internal fun isSemanticVersionNewer(remoteVer: String, localVer: String): Boolean {
+        val (rCore, rPre) = splitSemVer(remoteVer)
+        val (lCore, lPre) = splitSemVer(localVer)
+        val len = maxOf(rCore.size, lCore.size)
+        for (i in 0 until len) {
+            val rv = rCore.getOrElse(i) { 0 }
+            val lv = lCore.getOrElse(i) { 0 }
             if (rv != lv) return rv > lv
         }
-        return false
+        // Core versions equal: release (null/empty pre-release) > pre-release
+        if (rPre == lPre) return false
+        if (rPre.isEmpty()) return true
+        if (lPre.isEmpty()) return false
+        return comparePreRelease(rPre, lPre) > 0
     }
 
-    private fun semanticToSyntheticCode(ver: String): Long {
-        val parts = ver.split(".").map { it.toLongOrNull() ?: 0L }
-        val major = parts.getOrElse(0) { 0L }
-        val minor = parts.getOrElse(1) { 0L }
-        val patch = parts.getOrElse(2) { 0L }
+    private fun splitSemVer(ver: String): Pair<List<Int>, String> {
+        val clean = ver.trim().removePrefix("v").removePrefix("V").substringBefore('+')
+        val dashIdx = clean.indexOf('-')
+        val corePart = if (dashIdx >= 0) clean.substring(0, dashIdx) else clean
+        val prePart = if (dashIdx >= 0) clean.substring(dashIdx + 1) else ""
+        val coreNums = corePart.split(".").map { seg ->
+            val digits = seg.takeWhile { it.isDigit() }
+            digits.toIntOrNull() ?: 0
+        }
+        return coreNums to prePart
+    }
+
+    private fun comparePreRelease(a: String, b: String): Int {
+        val aParts = a.split(".")
+        val bParts = b.split(".")
+        val len = maxOf(aParts.size, bParts.size)
+        for (i in 0 until len) {
+            if (i >= aParts.size) return -1
+            if (i >= bParts.size) return 1
+            val ap = aParts[i]
+            val bp = bParts[i]
+            val an = ap.toIntOrNull()
+            val bn = bp.toIntOrNull()
+            val cmp = when {
+                an != null && bn != null -> an.compareTo(bn)
+                an != null -> -1
+                bn != null -> 1
+                else -> ap.compareTo(bp)
+            }
+            if (cmp != 0) return cmp
+        }
+        return 0
+    }
+
+    internal fun semanticToSyntheticCode(ver: String): Long {
+        val (parts, _) = splitSemVer(ver)
+        val major = parts.getOrElse(0) { 0 }.toLong()
+        val minor = parts.getOrElse(1) { 0 }.toLong()
+        val patch = parts.getOrElse(2) { 0 }.toLong()
         return major * 10_000L + minor * 100L + patch
     }
 
@@ -295,14 +442,39 @@ object OtaUpdateManager {
         downloadUrl: String,
         versionName: String,
         network: Network?,
-        bypassProxy: Boolean
+        bypassProxy: Boolean,
+        expectedSizeBytes: Long = 0L,
+        expectedSha256: String = ""
+    ): File? {
+        return downloadApkToCacheDir(
+            cacheDir = context.cacheDir,
+            downloadUrl = downloadUrl,
+            versionName = versionName,
+            network = network,
+            bypassProxy = bypassProxy,
+            expectedSizeBytes = expectedSizeBytes,
+            expectedSha256 = expectedSha256
+        )
+    }
+
+    internal fun downloadApkToCacheDir(
+        cacheDir: File,
+        downloadUrl: String,
+        versionName: String,
+        network: Network?,
+        bypassProxy: Boolean,
+        expectedSizeBytes: Long = 0L,
+        expectedSha256: String = "",
+        minValidBytes: Long = MIN_VALID_APK_BYTES
     ): File? {
         var conn: HttpURLConnection? = null
+        var tempFile: File? = null
         return try {
-            val outDir = File(context.cacheDir, OTA_DIR).apply { mkdirs() }
+            val outDir = File(cacheDir, OTA_DIR).apply { mkdirs() }
             outDir.listFiles()?.forEach { it.delete() }
-            val tempFile = File(outDir, "Antigravity-v${versionName}.apk.part")
-            val finalFile = File(outDir, "Antigravity-v${versionName}.apk")
+            val safeVer = versionName.replace(Regex("""[^\w.-]"""), "_").ifBlank { "latest" }
+            tempFile = File(outDir, "Antigravity-v${safeVer}.apk.part")
+            val finalFile = File(outDir, "Antigravity-v${safeVer}.apk")
 
             val url = URL(downloadUrl)
             conn = (when {
@@ -316,7 +488,10 @@ object OtaUpdateManager {
                 instanceFollowRedirects = true
             }
 
-            if (conn.responseCode != 200) return null
+            if (conn.responseCode != 200) {
+                tempFile.delete()
+                return null
+            }
             conn.inputStream.use { input ->
                 FileOutputStream(tempFile).use { output ->
                     val buf = ByteArray(65536)
@@ -329,13 +504,22 @@ object OtaUpdateManager {
                 }
             }
 
-            if (tempFile.length() < 100_000L) {
+            if (tempFile.length() < minValidBytes || !verifyApkIntegrity(tempFile, expectedSizeBytes, expectedSha256)) {
                 tempFile.delete()
                 return null
             }
-            tempFile.renameTo(finalFile)
+            if (finalFile.exists()) {
+                finalFile.delete()
+            }
+            if (!tempFile.renameTo(finalFile)) {
+                tempFile.delete()
+                return null
+            }
             finalFile
         } catch (_: Exception) {
+            try {
+                tempFile?.delete()
+            } catch (_: Exception) {}
             null
         } finally {
             try {
@@ -344,7 +528,32 @@ object OtaUpdateManager {
         }
     }
 
+    internal fun verifyApkIntegrity(file: File, expectedSizeBytes: Long, expectedSha256: String): Boolean {
+        if (!file.isFile) return false
+        if (expectedSizeBytes > 0L && file.length() != expectedSizeBytes) {
+            return false
+        }
+        val cleanSha = expectedSha256.trim()
+        if (cleanSha.isNotEmpty()) {
+            val digest = MessageDigest.getInstance("SHA-256")
+            FileInputStream(file).use { fis ->
+                val buf = ByteArray(65536)
+                while (true) {
+                    val n = fis.read(buf)
+                    if (n <= 0) break
+                    digest.update(buf, 0, n)
+                }
+            }
+            val actualHex = digest.digest().joinToString("") { "%02x".format(it) }
+            if (!actualHex.equals(cleanSha, ignoreCase = true)) {
+                return false
+            }
+        }
+        return true
+    }
+
     private fun promptOrInstallApk(activity: Activity, apkFile: File) {
+        if (activity.isFinishing || activity.isDestroyed) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
             !activity.packageManager.canRequestPackageInstalls()
         ) {
@@ -367,6 +576,7 @@ object OtaUpdateManager {
     }
 
     private fun launchSystemPackageInstaller(activity: Activity, apkFile: File) {
+        if (activity.isFinishing || activity.isDestroyed) return
         try {
             val apkUri = FileProvider.getUriForFile(
                 activity,

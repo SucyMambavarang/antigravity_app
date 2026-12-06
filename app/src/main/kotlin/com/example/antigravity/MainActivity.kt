@@ -20,6 +20,7 @@ import android.graphics.drawable.GradientDrawable
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
 import android.net.http.SslError
 import android.os.Build
@@ -45,9 +46,14 @@ import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.launch
+import java.net.URLEncoder
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.math.abs
 
 class MainActivity : ComponentActivity() {
 
@@ -62,7 +68,7 @@ class MainActivity : ComponentActivity() {
         private const val KEY_SHOW_HUD_PILL = "show_channel_hud_pill"
         private const val KEY_BATTERY_PROMPT_SHOWN = "battery_whitelist_prompted"
 
-        private const val DEFAULT_TEMPLATE_URL = "https://antigravity.google.com"
+        // Loads original https://antigravity.google.com WebView UI via AccountSessionGuard
         private const val DEFAULT_LOCAL_URL = "http://192.168.8.101:8765"
         private const val SPLASH_FALLBACK_TIMEOUT_MS = 3500L
         private const val SPLASH_FADE_DURATION_MS = 260L
@@ -76,7 +82,7 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var rootContainer: FrameLayout
     private lateinit var webView: PersistentWebView
-    private var linkStatusBadge: TextView? = null
+    private var linkStatusBadge: LinkStatusBadgeView? = null
     private var splashOverlay: FrameLayout? = null
     private var customFullscreenView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
@@ -85,6 +91,16 @@ class MainActivity : ComponentActivity() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val ioExecutor = Executors.newSingleThreadExecutor()
+    private val initialWebLoadDispatched = AtomicBoolean(false)
+
+    @Volatile
+    private var pendingAccountSwitch: Boolean = false
+
+    @Volatile
+    private var lastObservedBridgeConnected: Boolean? = null
+
+    private var lastRendererCrashElapsedMs = 0L
+    private var rendererCrashCount = 0
 
     private var backLongPressHandled = false
     private var lastBackDispatchElapsedMs = 0L
@@ -93,7 +109,8 @@ class MainActivity : ComponentActivity() {
     private var activeConfigDialog: Dialog? = null
 
     private var connectivityManager: ConnectivityManager? = null
-    private var networkCallbackRegistered = false
+    private var defaultNetworkCallbackRegistered = false
+    private var wifiNetworkCallbackRegistered = false
 
     private val splashTimeoutRunnable = Runnable {
         dismissSplashOverlay()
@@ -166,7 +183,15 @@ class MainActivity : ComponentActivity() {
 
         val compressEnabled = isFastImageUploadEnabled()
         val capturedUris = rawUris
-        ioExecutor.execute {
+        runOnIoExecutor(
+            onRejected = {
+                mainHandler.post {
+                    try {
+                        callback.onReceiveValue(null)
+                    } catch (_: Exception) {}
+                }
+            }
+        ) {
             val optimized = ImageUploadOptimizer.optimizeUrisIfNeeded(
                 applicationContext,
                 capturedUris,
@@ -174,6 +199,12 @@ class MainActivity : ComponentActivity() {
             )
             val compressedCount = optimized.indices.count { optimized[it] != capturedUris[it] }
             mainHandler.post {
+                if (isFinishing || isDestroyed || (::webView.isInitialized && webView.isDestroyedFlag)) {
+                    try {
+                        callback.onReceiveValue(null)
+                    } catch (_: Exception) {}
+                    return@post
+                }
                 if (compressedCount > 0) {
                     Toast.makeText(
                         this@MainActivity,
@@ -188,36 +219,43 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) {
-            mainHandler.post {
-                if (!::webView.isInitialized) return@post
-                try {
-                    webView.setNetworkAvailable(true)
-                    pollAndApplySeamlessLink()
-                    warmUpActiveConnection()
-                } catch (_: Exception) {}
-            }
-        }
-
-        override fun onLost(network: Network) {
-            mainHandler.post {
-                pollAndApplySeamlessLink()
-            }
-        }
-
-        override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-            if (networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+    private fun createNetworkCallback(): ConnectivityManager.NetworkCallback {
+        return object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                LocalChannelMultiplexer.onNetworkChanged(applicationContext, getSavedLocalUrl())
                 mainHandler.post {
-                    if (!::webView.isInitialized) return@post
+                    if (isFinishing || isDestroyed || !::webView.isInitialized || webView.isDestroyedFlag) {
+                        return@post
+                    }
                     try {
                         webView.setNetworkAvailable(true)
-                        pollAndApplySeamlessLink()
+                        warmUpActiveConnection()
                     } catch (_: Exception) {}
+                }
+            }
+
+            override fun onLost(network: Network) {
+                LocalChannelMultiplexer.onNetworkChanged(applicationContext, getSavedLocalUrl())
+            }
+
+            override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                LocalChannelMultiplexer.onNetworkChanged(applicationContext, getSavedLocalUrl())
+                if (networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                    mainHandler.post {
+                        if (isFinishing || isDestroyed || !::webView.isInitialized || webView.isDestroyedFlag) {
+                            return@post
+                        }
+                        try {
+                            webView.setNetworkAvailable(true)
+                        } catch (_: Exception) {}
+                    }
                 }
             }
         }
     }
+
+    private val defaultNetworkCallback = createNetworkCallback()
+    private val wifiNetworkCallback = createNetworkCallback()
 
     private fun isDarkMode(): Boolean {
         val nightModeFlags = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
@@ -227,9 +265,6 @@ class MainActivity : ComponentActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-
-        // Start seamless local loopback multiplexer BEFORE WebView initializes
-        LocalChannelMultiplexer.ensureStarted(applicationContext)
 
         val isDark = isDarkMode()
         val adaptiveBgColor = if (isDark) Color.parseColor("#0F172A") else Color.parseColor("#FFFFFF")
@@ -248,10 +283,13 @@ class MainActivity : ComponentActivity() {
         webView = createConfiguredWebView(adaptiveBgColor)
         rootContainer.addView(webView)
 
-        val badge = createTopRightLinkBadge()
+        val badge = LinkStatusBadgeView(this).apply {
+            setOnBadgeClickListener { showSessionConfigDialog(isFirstLaunch = false) }
+        }
         linkStatusBadge = badge
         rootContainer.addView(badge)
         updateBadgeVisibility()
+        observeLinkState(badge)
 
         val overlay = createSplashOverlay(isDark, adaptiveBgColor)
         splashOverlay = overlay
@@ -274,20 +312,40 @@ class MainActivity : ComponentActivity() {
         ensureKeepAliveServiceStarted()
 
         mainHandler.postDelayed(splashTimeoutRunnable, SPLASH_FALLBACK_TIMEOUT_MS)
-        pollAndApplySeamlessLink()
         mainHandler.postDelayed(linkMonitorRunnable, LINK_MONITOR_INTERVAL_MS)
 
-        // Always load the 100% original official Antigravity web UI (preserving user's /u/X/ login)
+        // Start loopback proxy and await ProxyController.setProxyOverride readiness before initial WebView load
+        val pendingSavedState = savedInstanceState
+        LocalChannelMultiplexer.startAsync(applicationContext) {
+            mainHandler.post {
+                if (isFinishing || isDestroyed || !::webView.isInitialized || webView.isDestroyedFlag) {
+                    return@post
+                }
+                if (initialWebLoadDispatched.compareAndSet(false, true)) {
+                    performInitialWebViewLoad(pendingSavedState)
+                }
+            }
+        }
+    }
+
+    private fun performInitialWebViewLoad(savedInstanceState: Bundle?) {
+        val lockedIdx = getLockedAccountIndex() ?: 0
         val initialOfficialUrl = getCleanOfficialPortalUrl()
         if (savedInstanceState != null) {
             val restored = webView.restoreState(savedInstanceState)
-            val currentRestoredUrl = webView.url.orEmpty()
-            if (restored == null || isLocalBridgePageUrl(currentRestoredUrl)) {
+            val currentRestoredUrl = webView.url
+            if (restored == null || isLocalBridgePageUrl(currentRestoredUrl.orEmpty())) {
                 webView.loadUrl(initialOfficialUrl)
+            } else {
+                val sanitized = AccountSessionGuard.sanitizeRestoredUrl(currentRestoredUrl, lockedIdx)
+                if (sanitized != currentRestoredUrl) {
+                    webView.loadUrl(sanitized)
+                }
             }
         } else {
             webView.loadUrl(initialOfficialUrl)
         }
+        pollAndApplySeamlessLink()
     }
 
     private fun isLocalBridgePageUrl(url: String): Boolean {
@@ -297,22 +355,18 @@ class MainActivity : ComponentActivity() {
     private fun getCleanOfficialPortalUrl(): String {
         val lockedIdx = getLockedAccountIndex()
         if (lockedIdx != null && lockedIdx >= 0) {
-            return buildAccountPortalUrl(lockedIdx)
+            return AccountSessionGuard.buildAccountPortalUrl(lockedIdx)
         }
         val saved = getSavedSessionUrl()
         if (!saved.isNullOrBlank() && !isLocalBridgePageUrl(saved)) {
-            extractAccountIndexFromUrl(saved)?.let { idx ->
+            AccountSessionGuard.extractAccountIndex(saved)?.let { idx ->
                 saveLockedAccountIndex(idx)
-                return buildAccountPortalUrl(idx)
+                return AccountSessionGuard.buildAccountPortalUrl(idx)
             }
-            return saved
+            return AccountSessionGuard.sanitizeRestoredUrl(saved, 0)
         }
-        saveSessionUrl(DEFAULT_TEMPLATE_URL)
-        return DEFAULT_TEMPLATE_URL
-    }
-
-    private fun buildAccountPortalUrl(index: Int): String {
-        return "https://antigravity.google.com/u/$index/"
+        saveSessionUrl(AccountSessionGuard.DEFAULT_PORTAL_URL)
+        return AccountSessionGuard.DEFAULT_PORTAL_URL
     }
 
     private fun getLockedAccountIndex(): Int? {
@@ -323,159 +377,63 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun saveLockedAccountIndex(index: Int) {
+        val safeIdx = index.coerceAtLeast(0)
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         prefs.edit()
-            .putInt(KEY_ACCOUNT_USER_INDEX, index)
-            .putString(KEY_SESSION_URL, buildAccountPortalUrl(index))
+            .putInt(KEY_ACCOUNT_USER_INDEX, safeIdx)
+            .putString(KEY_SESSION_URL, AccountSessionGuard.buildAccountPortalUrl(safeIdx))
             .apply()
     }
 
-    private fun extractAccountIndexFromUrl(url: String?): Int? {
-        if (url.isNullOrBlank()) return null
-        // Match /u/0, /u/6/, etc. (with OR without trailing slash!)
-        Regex("""/u/(\d+)(?:/|$|\?|#)""").find(url)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let {
-            return it
-        }
-        // Match ?authuser=6 or &authuser=6
-        Regex("""[?&]authuser=(\d+)""").find(url)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let {
-            return it
-        }
-        return null
+    private fun clearLockedAccountIndex() {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit()
+            .remove(KEY_ACCOUNT_USER_INDEX)
+            .putString(KEY_SESSION_URL, AccountSessionGuard.DEFAULT_PORTAL_URL)
+            .apply()
     }
 
-    /**
-     * Compact, sleek top-right status badge showing Wired / Wireless / Cloud link state in real time.
-     * Supports smooth dragging if user wants to reposition, and tap to open settings.
-     */
-    @SuppressLint("ClickableViewAccessibility")
-    private fun createTopRightLinkBadge(): TextView {
-        val pill = TextView(this).apply {
-            text = "🔵 检测链路..."
-            textSize = 10.5f
-            setTextColor(Color.parseColor("#F8FAFC"))
-            setTypeface(typeface, Typeface.BOLD)
-            setPadding(dp(9), dp(4), dp(9), dp(4))
-            elevation = dp(8).toFloat()
-            alpha = 0.92f
-            background = buildBadgeBackground("#38BDF8")
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP or Gravity.END
-            ).apply {
-                topMargin = dp(34)
-                marginEnd = dp(10)
+    private fun observeLinkState(badge: LinkStatusBadgeView) {
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                LocalChannelMultiplexer.linkStateFlow.collect { snap ->
+                    badge.render(snap)
+                    if ((snap.kind == LinkKind.WIRELESS || snap.kind == LinkKind.REMOTE_LAN) &&
+                        snap.endpointHost.isNotBlank()
+                    ) {
+                        saveLocalUrl("http://${snap.endpointHost}:${snap.bridgePort}")
+                    }
+                    val bridgeConnected = TransparentHistoryAccelerator.isBridgeConnected(snap)
+                    val prev = lastObservedBridgeConnected
+                    lastObservedBridgeConnected = bridgeConnected
+                    if (prev != bridgeConnected && ::webView.isInitialized && !webView.isDestroyedFlag) {
+                        val curHost = try {
+                            Uri.parse(webView.url ?: "").host
+                        } catch (_: Exception) {
+                            null
+                        }
+                        if (curHost?.equals(AccountSessionGuard.PORTAL_HOST, ignoreCase = true) == true) {
+                            webView.evaluateJavascriptSafely(
+                                TransparentHistoryAccelerator.buildAcceleratorJs(bridgeConnected),
+                                null
+                            )
+                        }
+                    }
+                }
             }
-        }
-
-        var downRawX = 0f
-        var downRawY = 0f
-        var startTransX = 0f
-        var startTransY = 0f
-        var dragging = false
-        val touchSlop = dp(8)
-
-        pill.setOnTouchListener { v, event ->
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    downRawX = event.rawX
-                    downRawY = event.rawY
-                    startTransX = v.translationX
-                    startTransY = v.translationY
-                    dragging = false
-                    true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val dx = event.rawX - downRawX
-                    val dy = event.rawY - downRawY
-                    if (!dragging && (abs(dx) > touchSlop || abs(dy) > touchSlop)) {
-                        dragging = true
-                    }
-                    if (dragging) {
-                        v.translationX = startTransX + dx
-                        v.translationY = startTransY + dy
-                    }
-                    true
-                }
-                MotionEvent.ACTION_UP -> {
-                    if (!dragging) {
-                        showSessionConfigDialog(isFirstLaunch = false)
-                    }
-                    true
-                }
-                else -> false
-            }
-        }
-
-        return pill
-    }
-
-    private fun buildBadgeBackground(strokeHex: String): GradientDrawable {
-        val density = resources.displayMetrics.density
-        return GradientDrawable().apply {
-            setColor(Color.parseColor("#CC0F172A"))
-            cornerRadius = 999 * density
-            setStroke((1.1f * density).toInt().coerceAtLeast(1), Color.parseColor(strokeHex))
         }
     }
 
     private fun updateBadgeVisibility() {
-        linkStatusBadge?.visibility = if (isHudPillEnabled()) View.VISIBLE else View.GONE
+        linkStatusBadge?.setBadgeVisible(isHudPillEnabled())
     }
 
     private fun pollAndApplySeamlessLink() {
+        if (isFinishing || isDestroyed) return
         val savedLanHint = getSavedLocalUrl()
         val appCtx = applicationContext
-
-        ioExecutor.execute {
-            val snap = LocalChannelMultiplexer.refreshLinkStateSync(appCtx, savedLanHint)
-            if ((snap.kind == LinkKind.WIRELESS || snap.kind == LinkKind.REMOTE_LAN) &&
-                snap.endpointHost.isNotBlank()
-            ) {
-                saveLocalUrl("http://${snap.endpointHost}:8765")
-            }
-
-            mainHandler.post {
-                renderLinkBadge(snap)
-            }
-        }
-    }
-
-    private fun formatCompactTraffic(snap: LinkSnapshot): String {
-        val bps = snap.speedBps
-        return when {
-            bps >= 1024 * 1024 -> String.format(" · %.1fMB/s", bps / 1048576.0)
-            bps >= 2048 -> " · ${bps / 1024}KB/s"
-            snap.activeTunnels > 0 -> " · ${snap.activeTunnels}路"
-            else -> ""
-        }
-    }
-
-    private fun renderLinkBadge(snap: LinkSnapshot) {
-        val badge = linkStatusBadge ?: return
-        val rttPart = snap.rttMs?.let { " ${it}ms" } ?: ""
-        val trafficPart = formatCompactTraffic(snap)
-        when (snap.kind) {
-            LinkKind.WIRED -> {
-                badge.text = "🟢 有线$rttPart$trafficPart"
-                badge.background = buildBadgeBackground("#22C55E")
-            }
-            LinkKind.WIRELESS -> {
-                badge.text = "🟢 无线$rttPart$trafficPart"
-                badge.background = buildBadgeBackground("#22C55E")
-            }
-            LinkKind.REMOTE_LAN -> {
-                badge.text = "🟢 组网$rttPart$trafficPart"
-                badge.background = buildBadgeBackground("#10B981")
-            }
-            LinkKind.CLOUD -> {
-                badge.text = "🔵 云端直连$trafficPart"
-                badge.background = buildBadgeBackground("#38BDF8")
-            }
-            LinkKind.OFFLINE -> {
-                badge.text = "🔴 网络断开"
-                badge.background = buildBadgeBackground("#EF4444")
-            }
+        runOnIoExecutor {
+            LocalChannelMultiplexer.refreshLinkStateSync(appCtx, savedLanHint)
         }
     }
 
@@ -528,26 +486,39 @@ class MainActivity : ComponentActivity() {
         try {
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
             connectivityManager = cm
-            if (!networkCallbackRegistered) {
-                cm.registerDefaultNetworkCallback(networkCallback)
-                networkCallbackRegistered = true
+            if (!defaultNetworkCallbackRegistered) {
+                cm.registerDefaultNetworkCallback(defaultNetworkCallback)
+                defaultNetworkCallbackRegistered = true
+            }
+            if (!wifiNetworkCallbackRegistered) {
+                val wifiRequest = NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                    .build()
+                cm.registerNetworkCallback(wifiRequest, wifiNetworkCallback)
+                wifiNetworkCallbackRegistered = true
             }
         } catch (_: Exception) {}
     }
 
     private fun unregisterNetworkWatcher() {
-        try {
-            if (networkCallbackRegistered) {
-                connectivityManager?.unregisterNetworkCallback(networkCallback)
-                networkCallbackRegistered = false
-            }
-        } catch (_: Exception) {}
+        if (defaultNetworkCallbackRegistered) {
+            try {
+                connectivityManager?.unregisterNetworkCallback(defaultNetworkCallback)
+            } catch (_: Exception) {}
+            defaultNetworkCallbackRegistered = false
+        }
+        if (wifiNetworkCallbackRegistered) {
+            try {
+                connectivityManager?.unregisterNetworkCallback(wifiNetworkCallback)
+            } catch (_: Exception) {}
+            wifiNetworkCallbackRegistered = false
+        }
     }
 
     private fun bindKeepAliveHeartbeat() {
         KeepAliveService.heartbeatListener = {
             mainHandler.post {
-                if (::webView.isInitialized && isKeepAliveEnabled()) {
+                if (!isFinishing && !isDestroyed && ::webView.isInitialized && !webView.isDestroyedFlag && isKeepAliveEnabled()) {
                     pollAndApplySeamlessLink()
                     warmUpActiveConnection()
                 }
@@ -595,6 +566,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun maybePromptBatteryWhitelistOnce() {
+        if (isFinishing || isDestroyed) return
         if (!isKeepAliveEnabled() || isIgnoringBatteryOptimizations()) return
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         if (prefs.getBoolean(KEY_BATTERY_PROMPT_SHOWN, false)) return
@@ -607,11 +579,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun warmUpActiveConnection() {
+        if (!::webView.isInitialized || webView.isDestroyedFlag) return
         val current = webView.url ?: return
         if (!current.startsWith("http://") && !current.startsWith("https://")) return
-        if (current.contains("accounts.google.com") || current.contains("/signin/")) return
+        if (current.contains(AccountSessionGuard.ACCOUNTS_HOST) || current.contains("/signin/")) return
 
-        webView.evaluateJavascript(
+        webView.evaluateJavascriptSafely(
             """
             (function() {
                 try {
@@ -629,8 +602,22 @@ class MainActivity : ComponentActivity() {
         )
     }
 
+    private fun runOnIoExecutor(onRejected: (() -> Unit)? = null, block: () -> Unit) {
+        if (isDestroyed || ioExecutor.isShutdown) {
+            onRejected?.invoke()
+            return
+        }
+        try {
+            ioExecutor.execute(block)
+        } catch (_: RejectedExecutionException) {
+            onRejected?.invoke()
+        } catch (_: Exception) {
+            onRejected?.invoke()
+        }
+    }
+
     private fun flushCookiesAsync() {
-        ioExecutor.execute {
+        runOnIoExecutor {
             try {
                 CookieManager.getInstance().flush()
             } catch (_: Exception) {}
@@ -816,7 +803,9 @@ class MainActivity : ComponentActivity() {
             .withEndAction {
                 stopSplashAnimations()
                 overlay.visibility = View.GONE
-                maybePromptBatteryWhitelistOnce()
+                if (!isFinishing && !isDestroyed) {
+                    maybePromptBatteryWhitelistOnce()
+                }
             }
             .start()
     }
@@ -946,31 +935,50 @@ class MainActivity : ComponentActivity() {
         if (!url.startsWith("http://") && !url.startsWith("https://")) return
         if (isLocalBridgePageUrl(url)) return
 
-        // Capture explicit /u/N or ?authuser=N even during Google AccountChooser handoff!
-        if (url.contains("antigravity.google.com")) {
-            extractAccountIndexFromUrl(url)?.let { idx ->
-                saveLockedAccountIndex(idx)
+        val parsedHost = try {
+            Uri.parse(url).host?.lowercase()
+        } catch (_: Exception) {
+            null
+        }
+        val parsedPath = try {
+            Uri.parse(url).path.orEmpty()
+        } catch (_: Exception) {
+            ""
+        }
+
+        if (parsedHost == AccountSessionGuard.PORTAL_HOST &&
+            !parsedPath.startsWith("/__agy_local") &&
+            !parsedPath.startsWith("/oauth") &&
+            !parsedPath.startsWith("/continue") &&
+            !parsedPath.startsWith("/signin")
+        ) {
+            AccountSessionGuard.extractAccountIndex(url)?.let { idx ->
+                if (idx > 0 || pendingAccountSwitch || getLockedAccountIndex() == null) {
+                    saveLockedAccountIndex(idx)
+                }
             }
         }
 
-        if (url.contains("/signin/") || url.contains("/oauth") || url.contains("accounts.google.com")) {
+        if (url.contains("/signin/") || url.contains("/oauth") || url.contains(AccountSessionGuard.ACCOUNTS_HOST)) {
             return
         }
 
-        saveLastActiveUrl(url)
+        val lockedIdx = getLockedAccountIndex() ?: 0
+        val sanitized = AccountSessionGuard.sanitizeRestoredUrl(url, lockedIdx)
+        saveLastActiveUrl(sanitized)
 
-        // IMPORTANT: Never overwrite KEY_SESSION_URL back to primary /u/0 when an internal SPA URL omits /u/!
-        if (url.startsWith("https://antigravity.google.com")) {
-            val explicitIdx = extractAccountIndexFromUrl(url)
-            if (explicitIdx != null) {
+        if (parsedHost == AccountSessionGuard.PORTAL_HOST) {
+            val explicitIdx = AccountSessionGuard.extractAccountIndex(sanitized)
+            if (explicitIdx != null && (explicitIdx > 0 || getLockedAccountIndex() == null)) {
                 saveLockedAccountIndex(explicitIdx)
-            } else if (getSavedSessionUrl().isNullOrBlank()) {
-                saveSessionUrl(DEFAULT_TEMPLATE_URL)
+            } else if (getSavedSessionUrl().isNullOrBlank() && lockedIdx == 0) {
+                saveSessionUrl(AccountSessionGuard.DEFAULT_PORTAL_URL)
             }
         }
     }
 
     private fun showSessionConfigDialog(isFirstLaunch: Boolean) {
+        if (isFinishing || isDestroyed) return
         if (activeConfigDialog?.isShowing == true) return
 
         val dialog = Dialog(this)
@@ -1040,29 +1048,6 @@ class MainActivity : ComponentActivity() {
             }
         }
         card.addView(statusCard)
-
-        if (snap.kind == LinkKind.WIRED || snap.kind == LinkKind.WIRELESS || snap.kind == LinkKind.REMOTE_LAN) {
-            card.addView(TextView(context).apply {
-                text = "⚡ 15ms 秒看本机全部对话记录 (不绕美国谷歌)"
-                textSize = 13f
-                setTypeface(typeface, Typeface.BOLD)
-                gravity = Gravity.CENTER
-                setTextColor(Color.parseColor("#052E16"))
-                setPadding(dp(12), dp(10), dp(12), dp(10))
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { bottomMargin = dp(10) }
-                background = GradientDrawable().apply {
-                    setColor(Color.parseColor("#4ADE80"))
-                    cornerRadius = 9 * density
-                }
-                setOnClickListener {
-                    dialog.dismiss()
-                    LocalRecordsDialog.show(this@MainActivity)
-                }
-            })
-        }
 
         val pcHostLabel = TextView(context).apply {
             text = "电脑端无线 IP（同 Wi-Fi 下支持 UDP 自动发现，也可手动指定）"
@@ -1252,8 +1237,9 @@ class MainActivity : ComponentActivity() {
                     setStroke((1 * density).toInt().coerceAtLeast(1), Color.parseColor(if (isSelected) "#60A5FA" else "#334155"))
                 }
                 setOnClickListener {
+                    pendingAccountSwitch = false
                     saveLockedAccountIndex(slotIdx)
-                    val targetPortal = buildAccountPortalUrl(slotIdx)
+                    val targetPortal = AccountSessionGuard.buildAccountPortalUrl(slotIdx)
                     saveLastActiveUrl(targetPortal)
                     dialog.dismiss()
                     webView.loadUrl(targetPortal)
@@ -1277,8 +1263,8 @@ class MainActivity : ComponentActivity() {
             isFocusable = true
             setOnClickListener {
                 dialog.dismiss()
-                // Do NOT reset KEY_SESSION_URL to u/0 before choosing; let the chosen ?authuser=N update it!
-                val chooserUrl = "https://accounts.google.com/AccountChooser?continue=https://antigravity.google.com/"
+                pendingAccountSwitch = true
+                val chooserUrl = "https://${AccountSessionGuard.ACCOUNTS_HOST}/AccountChooser?continue=${URLEncoder.encode(AccountSessionGuard.DEFAULT_PORTAL_URL, "UTF-8")}"
                 webView.loadUrl(chooserUrl)
                 applyImmersiveFullScreen()
             }
@@ -1296,12 +1282,16 @@ class MainActivity : ComponentActivity() {
                 dialog.dismiss()
                 CookieManager.getInstance().removeAllCookies {
                     flushCookiesAsync()
-                    saveSessionUrl(DEFAULT_TEMPLATE_URL)
-                    saveLastActiveUrl(DEFAULT_TEMPLATE_URL)
+                    clearLockedAccountIndex()
+                    pendingAccountSwitch = true
+                    saveLastActiveUrl(AccountSessionGuard.DEFAULT_PORTAL_URL)
                     runOnUiThread {
-                        webView.clearCache(true)
-                        webView.loadUrl("https://accounts.google.com/AccountChooser?continue=https://antigravity.google.com/")
-                        applyImmersiveFullScreen()
+                        if (!isFinishing && !isDestroyed && ::webView.isInitialized && !webView.isDestroyedFlag) {
+                            webView.clearCache(true)
+                            val chooserUrl = "https://${AccountSessionGuard.ACCOUNTS_HOST}/AccountChooser?continue=${URLEncoder.encode(AccountSessionGuard.DEFAULT_PORTAL_URL, "UTF-8")}"
+                            webView.loadUrl(chooserUrl)
+                            applyImmersiveFullScreen()
+                        }
                     }
                 }
             }
@@ -1343,6 +1333,7 @@ class MainActivity : ComponentActivity() {
                     saveLocalUrl(rawLan)
                 }
                 dialog.dismiss()
+                LocalChannelMultiplexer.onNetworkChanged(applicationContext, getSavedLocalUrl())
                 pollAndApplySeamlessLink()
                 applyImmersiveFullScreen()
             }
@@ -1403,6 +1394,45 @@ class MainActivity : ComponentActivity() {
         cookieManager.setAcceptThirdPartyCookies(targetWebView, true)
 
         targetWebView.webViewClient = object : WebViewClient() {
+            private fun injectPortalScripts(view: WebView?, url: String?) {
+                val parsedUri = try {
+                    Uri.parse(url ?: "")
+                } catch (_: Exception) {
+                    null
+                }
+                val host = parsedUri?.host ?: return
+                if (!host.equals(AccountSessionGuard.PORTAL_HOST, ignoreCase = true)) return
+
+                val lockedIdx = getLockedAccountIndex() ?: 0
+                val bridgeConnected = TransparentHistoryAccelerator.isBridgeConnected(
+                    LocalChannelMultiplexer.currentSnapshot
+                )
+                lastObservedBridgeConnected = bridgeConnected
+
+                val sessionLockJs = AccountSessionGuard.buildSessionLockJs(lockedIdx)
+                val accelJs = TransparentHistoryAccelerator.buildAcceleratorJs(bridgeConnected)
+                if (view is PersistentWebView) {
+                    view.evaluateJavascriptSafely(sessionLockJs, null)
+                    view.evaluateJavascriptSafely(accelJs, null)
+                } else {
+                    view?.evaluateJavascript(sessionLockJs, null)
+                    view?.evaluateJavascript(accelJs, null)
+                }
+            }
+
+            override fun shouldInterceptRequest(
+                view: WebView?,
+                request: WebResourceRequest?
+            ): WebResourceResponse? {
+                TransparentHistoryAccelerator.shouldInterceptRequest(applicationContext, request)?.let {
+                    return it
+                }
+                WebSubresourceCache.maybeServeStaticAsset(applicationContext, request)?.let {
+                    return it
+                }
+                return super.shouldInterceptRequest(view, request)
+            }
+
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
             }
@@ -1410,11 +1440,41 @@ class MainActivity : ComponentActivity() {
             override fun onPageCommitVisible(view: WebView?, url: String?) {
                 super.onPageCommitVisible(view, url)
                 dismissSplashOverlay()
+                injectPortalScripts(view, url)
             }
 
             override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
                 super.doUpdateVisitedHistory(view, url, isReload)
                 persistNavigatedUrl(url)
+
+                val urlStr = url ?: return
+                val parsedUri = try {
+                    Uri.parse(urlStr)
+                } catch (_: Exception) {
+                    null
+                }
+                val host = parsedUri?.host ?: return
+                if (!pendingAccountSwitch && host.equals(AccountSessionGuard.PORTAL_HOST, ignoreCase = true)) {
+                    val lockedIdx = getLockedAccountIndex() ?: 0
+                    val lockJs = AccountSessionGuard.buildSessionLockJs(lockedIdx)
+                    if (view is PersistentWebView) {
+                        view.evaluateJavascriptSafely(lockJs, null)
+                    } else {
+                        view?.evaluateJavascript(lockJs, null)
+                    }
+                    val decision = AccountSessionGuard.evaluateNavigation(
+                        url = urlStr,
+                        lockedIndex = lockedIdx,
+                        isRedirect = false,
+                        pendingAccountSwitch = false
+                    )
+                    if (decision is NavDecision.REDIRECT &&
+                        decision.targetUrl != urlStr &&
+                        !AccountSessionGuard.isTrailingSlashSelfRedirect(urlStr, decision.targetUrl)
+                    ) {
+                        view?.loadUrl(decision.targetUrl)
+                    }
+                }
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
@@ -1423,8 +1483,28 @@ class MainActivity : ComponentActivity() {
                 persistNavigatedUrl(url)
                 flushCookiesAsync()
 
-                view?.evaluateJavascript(
-                    """
+                val parsedUri = try {
+                    Uri.parse(url ?: "")
+                } catch (_: Exception) {
+                    null
+                }
+                val host = parsedUri?.host ?: return
+                if (!host.equals(AccountSessionGuard.PORTAL_HOST, ignoreCase = true)) return
+
+                val path = parsedUri.path.orEmpty()
+                val resolvedIdx = AccountSessionGuard.extractAccountIndex(url)
+                val isResolvedPortalRoute = resolvedIdx != null ||
+                    (path.length > 1 &&
+                        !path.startsWith("/oauth") &&
+                        !path.startsWith("/continue") &&
+                        !path.startsWith("/signin"))
+                if (isResolvedPortalRoute) {
+                    pendingAccountSwitch = false
+                }
+
+                injectPortalScripts(view, url)
+
+                val styleJs = """
                     (function() {
                         try {
                             if (!document.getElementById('__agy_mobile_style') && document.head) {
@@ -1451,9 +1531,12 @@ class MainActivity : ComponentActivity() {
                             }
                         } catch (e) {}
                     })();
-                    """.trimIndent(),
-                    null
-                )
+                """.trimIndent()
+                if (view is PersistentWebView) {
+                    view.evaluateJavascriptSafely(styleJs, null)
+                } else {
+                    view?.evaluateJavascript(styleJs, null)
+                }
             }
 
             override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
@@ -1489,35 +1572,74 @@ class MainActivity : ComponentActivity() {
             }
 
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                if (request?.isForMainFrame == false) return false
                 val uri = request?.url ?: return false
                 val scheme = uri.scheme?.lowercase() ?: return false
                 if (scheme == "http" || scheme == "https") {
                     val urlStr = uri.toString()
-                    // Capture explicit ?authuser=N from AccountChooser redirect and convert directly to /u/N/
-                    if (uri.host?.equals("antigravity.google.com", ignoreCase = true) == true) {
-                        val explicitAuthUser = uri.getQueryParameter("authuser")?.toIntOrNull()
-                        if (explicitAuthUser != null) {
-                            saveLockedAccountIndex(explicitAuthUser)
-                            if (uri.path.isNullOrEmpty() || uri.path == "/") {
-                                view?.loadUrl(buildAccountPortalUrl(explicitAuthUser))
+                    if (AccountSessionGuard.isTrailingSlashSelfRedirect(urlStr, view?.url)) {
+                        return true
+                    }
+                    val lockedIdx = getLockedAccountIndex() ?: 0
+                    val isRedirect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) request.isRedirect else false
+                    return when (
+                        val decision = AccountSessionGuard.evaluateNavigation(
+                            url = urlStr,
+                            lockedIndex = lockedIdx,
+                            isRedirect = isRedirect,
+                            pendingAccountSwitch = pendingAccountSwitch
+                        )
+                    ) {
+                        is NavDecision.ALLOW -> {
+                            if (uri.host?.equals(AccountSessionGuard.PORTAL_HOST, ignoreCase = true) == true) {
+                                val path = uri.path.orEmpty()
+                                val isAuthPath = path.startsWith("/oauth") ||
+                                    path.startsWith("/continue") ||
+                                    path.startsWith("/signin") ||
+                                    path.startsWith("/__agy_local")
+                                if (!isAuthPath) {
+                                    val idx = AccountSessionGuard.extractAccountIndex(urlStr)
+                                    if (pendingAccountSwitch) {
+                                        if (idx != null) saveLockedAccountIndex(idx)
+                                        pendingAccountSwitch = false
+                                    } else if (!isRedirect && idx != null && (idx > 0 || getLockedAccountIndex() == null)) {
+                                        saveLockedAccountIndex(idx)
+                                    }
+                                }
+                            }
+                            false
+                        }
+                        is NavDecision.REDIRECT -> {
+                            if (AccountSessionGuard.isTrailingSlashSelfRedirect(urlStr, decision.targetUrl)) {
                                 return true
                             }
-                        } else {
-                            extractAccountIndexFromUrl(urlStr)?.let { idx ->
-                                saveLockedAccountIndex(idx)
+                            val targetUri = try {
+                                Uri.parse(decision.targetUrl)
+                            } catch (_: Exception) {
+                                null
                             }
-                            // Prevent bare root redirect ("https://antigravity.google.com/") from bouncing user back to primary /u/0/!
-                            val lockedIdx = getLockedAccountIndex()
-                            if (lockedIdx != null && lockedIdx > 0 &&
-                                (uri.path.isNullOrEmpty() || uri.path == "/") &&
-                                uri.query.isNullOrEmpty()
+                            val targetHost = targetUri?.host
+                            val targetPath = targetUri?.path.orEmpty()
+                            if (targetHost?.equals(AccountSessionGuard.PORTAL_HOST, ignoreCase = true) == true &&
+                                !targetPath.startsWith("/oauth") &&
+                                !targetPath.startsWith("/continue") &&
+                                !targetPath.startsWith("/signin") &&
+                                !targetPath.startsWith("/__agy_local")
                             ) {
-                                view?.loadUrl(buildAccountPortalUrl(lockedIdx))
-                                return true
+                                val targetIdx = AccountSessionGuard.extractAccountIndex(decision.targetUrl)
+                                if (pendingAccountSwitch) {
+                                    if (targetIdx != null) saveLockedAccountIndex(targetIdx)
+                                    pendingAccountSwitch = false
+                                } else if (!isRedirect && targetIdx != null && targetIdx > 0 && targetIdx != lockedIdx) {
+                                    saveLockedAccountIndex(targetIdx)
+                                }
                             }
+                            if (view?.url != decision.targetUrl) {
+                                view?.loadUrl(decision.targetUrl)
+                            }
+                            true
                         }
                     }
-                    return false
                 }
                 return try {
                     startActivity(Intent(Intent.ACTION_VIEW, uri))
@@ -1596,15 +1718,26 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun recoverFromRendererGone() {
+        if (isFinishing || isDestroyed) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastRendererCrashElapsedMs < 2000L) {
+            rendererCrashCount++
+            if (rendererCrashCount > 3) return
+        } else {
+            rendererCrashCount = 1
+        }
+        lastRendererCrashElapsedMs = now
+
         try {
-            val restoreTarget = getLastActiveUrl()
-                ?.takeIf { !isLocalBridgePageUrl(it) }
-                ?: getCleanOfficialPortalUrl()
+            val lockedIdx = getLockedAccountIndex() ?: 0
+            val rawCandidate = getLastActiveUrl() ?: getSavedSessionUrl()
+            val restoreTarget = AccountSessionGuard.sanitizeRestoredUrl(rawCandidate, lockedIdx)
             val isDark = isDarkMode()
             val bgColor = if (isDark) Color.parseColor("#0F172A") else Color.parseColor("#FFFFFF")
 
             if (::webView.isInitialized) {
                 try {
+                    webView.keepSessionAliveInBackground = false
                     rootContainer.removeView(webView)
                     webView.destroy()
                 } catch (_: Exception) {}
@@ -1715,12 +1848,38 @@ class MainActivity : ComponentActivity() {
         mainHandler.removeCallbacksAndMessages(null)
         KeepAliveService.heartbeatListener = null
         unregisterNetworkWatcher()
+        try {
+            splashOverlay?.animate()?.cancel()
+        } catch (_: Exception) {}
         stopSplashAnimations()
+        try {
+            activeConfigDialog?.setOnDismissListener(null)
+            activeConfigDialog?.setOnCancelListener(null)
+            if (activeConfigDialog?.isShowing == true) {
+                activeConfigDialog?.dismiss()
+            }
+        } catch (_: Exception) {}
+        activeConfigDialog = null
         try {
             fileUploadCallback?.onReceiveValue(null)
         } catch (_: Exception) {}
         fileUploadCallback = null
-        flushCookiesAsync()
+        try {
+            CookieManager.getInstance().flush()
+        } catch (_: Exception) {}
+        if (::webView.isInitialized) {
+            try {
+                webView.keepSessionAliveInBackground = false
+                if (::rootContainer.isInitialized) {
+                    rootContainer.removeView(webView)
+                }
+                webView.destroy()
+            } catch (_: Exception) {}
+        }
+        try {
+            ioExecutor.shutdownNow()
+        } catch (_: Exception) {}
+        LocalChannelMultiplexer.stop()
         super.onDestroy()
     }
 
@@ -1734,7 +1893,7 @@ class MainActivity : ComponentActivity() {
             return
         }
 
-        if (!::webView.isInitialized) {
+        if (!::webView.isInitialized || webView.isDestroyedFlag) {
             handleRootDoubleBackExit()
             return
         }
@@ -1747,7 +1906,7 @@ class MainActivity : ComponentActivity() {
         }
         mainHandler.postDelayed(fallbackRunnable, 180L)
 
-        webView.evaluateJavascript(
+        webView.evaluateJavascriptSafely(
             """
             (function() {
                 try {
@@ -1794,7 +1953,7 @@ class MainActivity : ComponentActivity() {
             if (resolved.compareAndSet(false, true)) {
                 mainHandler.removeCallbacks(fallbackRunnable)
                 if (result != null && result.contains("CLOSED")) {
-                    return@evaluateJavascript
+                    return@evaluateJavascriptSafely
                 }
                 proceedWebHistoryOrRootBack()
             }

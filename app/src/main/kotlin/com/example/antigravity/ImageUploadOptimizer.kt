@@ -10,6 +10,7 @@ import android.provider.OpenableColumns
 import androidx.core.content.FileProvider
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.max
 
 /**
@@ -23,7 +24,43 @@ object ImageUploadOptimizer {
     private const val MAX_DIMENSION_PX = 2048
     private const val JPEG_QUALITY = 86
     private const val CACHE_SUBDIR = "upload_opt"
-    private const val MAX_CACHE_AGE_MS = 6 * 60 * 60 * 1000L // Clean up temp files older than 6h
+    internal const val MAX_CACHE_AGE_MS = 6 * 60 * 60 * 1000L // Clean up temp files older than 6h
+    private val outputSeq = AtomicInteger(0)
+
+    internal fun shouldSkipByMimeType(mimeType: String?): Boolean {
+        val lower = mimeType?.lowercase()?.trim() ?: return true
+        return !lower.startsWith("image/") || lower.contains("gif") || lower.contains("svg")
+    }
+
+    internal fun sanitizeBaseName(displayName: String?): String {
+        return (displayName ?: "")
+            .substringBeforeLast('.')
+            .replace(Regex("""[^\w\-\u4e00-\u9fa5]"""), "_")
+            .take(48)
+            .ifBlank { "image" }
+    }
+
+    internal fun buildUniqueOutputFilename(
+        displayName: String?,
+        index: Int,
+        timestampMs: Long = System.currentTimeMillis(),
+        seq: Int = outputSeq.incrementAndGet()
+    ): String {
+        val baseName = sanitizeBaseName(displayName)
+        return "${baseName}_${timestampMs}_${index}_${seq}.jpg"
+    }
+
+    internal fun cleanupExpiredFilesInDir(dir: File, nowMs: Long = System.currentTimeMillis()): Int {
+        if (!dir.exists() || !dir.isDirectory) return 0
+        val cutoff = nowMs - MAX_CACHE_AGE_MS
+        var deleted = 0
+        dir.listFiles()?.forEach { f ->
+            if (f.isFile && f.lastModified() < cutoff && f.delete()) {
+                deleted++
+            }
+        }
+        return deleted
+    }
 
     fun optimizeUrisIfNeeded(
         context: Context,
@@ -34,20 +71,17 @@ object ImageUploadOptimizer {
         cleanupOldCacheFiles(context)
 
         return Array(uris.size) { index ->
-            optimizeSingleUri(context, uris[index]) ?: uris[index]
+            optimizeSingleUri(context, uris[index], index) ?: uris[index]
         }
     }
 
-    private fun optimizeSingleUri(context: Context, uri: Uri): Uri? {
+    private fun optimizeSingleUri(context: Context, uri: Uri, index: Int): Uri? {
         try {
             val resolver = context.contentResolver
             val mimeType = resolver.getType(uri)?.lowercase() ?: return null
 
             // Keep animated GIFs, vector SVGs, and non-images strictly untouched
-            if (!mimeType.startsWith("image/") ||
-                mimeType.contains("gif") ||
-                mimeType.contains("svg")
-            ) {
+            if (shouldSkipByMimeType(mimeType)) {
                 return null
             }
 
@@ -153,11 +187,7 @@ object ImageUploadOptimizer {
             }
 
             val outDir = File(context.cacheDir, CACHE_SUBDIR).apply { mkdirs() }
-            val baseName = displayName.substringBeforeLast('.')
-                .replace(Regex("""[^\w\-\u4e00-\u9fa5]"""), "_")
-                .take(48)
-                .ifBlank { "image" }
-            val outFile = File(outDir, "${baseName}_${System.currentTimeMillis()}.jpg")
+            val outFile = File(outDir, buildUniqueOutputFilename(displayName, index))
 
             FileOutputStream(outFile).use { fos ->
                 jpegReadyBitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, fos)
@@ -197,14 +227,7 @@ object ImageUploadOptimizer {
 
     private fun cleanupOldCacheFiles(context: Context) {
         try {
-            val dir = File(context.cacheDir, CACHE_SUBDIR)
-            if (!dir.exists()) return
-            val cutoff = System.currentTimeMillis() - MAX_CACHE_AGE_MS
-            dir.listFiles()?.forEach { f ->
-                if (f.isFile && f.lastModified() < cutoff) {
-                    f.delete()
-                }
-            }
+            cleanupExpiredFilesInDir(File(context.cacheDir, CACHE_SUBDIR))
         } catch (_: Exception) {}
     }
 }

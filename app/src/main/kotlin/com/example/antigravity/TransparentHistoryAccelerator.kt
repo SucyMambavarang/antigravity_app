@@ -1,0 +1,524 @@
+package com.example.antigravity
+
+import android.content.Context
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import java.io.ByteArrayInputStream
+import java.net.URI
+import java.util.Locale
+
+internal data class LocalRouteResult(
+    val statusCode: Int,
+    val reasonPhrase: String,
+    val contentType: String,
+    val headers: Map<String, String>,
+    val body: String
+)
+
+internal fun interface BridgeHttpFetcher {
+    fun get(path: String, timeoutMs: Int): HttpResult
+}
+
+/**
+ * F15 & F16: Same-origin virtual bridge interceptor (`https://antigravity.google.com/__agy_local/...`)
+ * paired with a TrustedTypes-compliant in-WebView fetch accelerator.
+ *
+ * When connected to the PC bridge (`WIRED`, `WIRELESS`, `REMOTE_LAN`), conversation list and
+ * trajectory requests are accelerated/supplemented locally via `LocalChannelMultiplexer`.
+ * When disconnected (`CLOUD`, `OFFLINE`) or on error/503, all requests fall back silently to cloud.
+ */
+object TransparentHistoryAccelerator {
+
+    const val LOCAL_VIRTUAL_PREFIX = "/__agy_local/"
+    const val FALLBACK_CLOUD_BODY = """{"ok":false,"fallback":"cloud"}"""
+    private const val PORTAL_HOST = AccountSessionGuard.PORTAL_HOST
+    private const val BRIDGE_TIMEOUT_MS = 2500
+
+    private val SAFE_CONVERSATION_ID_REGEX = Regex("""^[A-Za-z0-9._-]{1,128}$""")
+    internal val AIPLATFORM_HOST_REGEX = Regex(
+        """^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?[.-])*aiplatform(?:[.-][a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\.googleapis\.com$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val ALLOWED_EXACT_PATHS = setOf(
+        "/api/ping",
+        "/api/update",
+        "/api/conversations"
+    )
+
+    fun isAiplatformHost(host: String?): Boolean {
+        if (host.isNullOrBlank()) return false
+        return AIPLATFORM_HOST_REGEX.matches(host.trim())
+    }
+
+    private val JSON_HEADERS = mapOf(
+        "Content-Type" to "application/json; charset=utf-8",
+        "Cache-Control" to "no-store",
+        "Access-Control-Allow-Origin" to "*"
+    )
+
+    private val OPTIONS_HEADERS = mapOf(
+        "Access-Control-Allow-Origin" to "*",
+        "Access-Control-Allow-Methods" to "GET, HEAD, OPTIONS",
+        "Access-Control-Allow-Headers" to "Content-Type",
+        "Cache-Control" to "no-store"
+    )
+
+    fun isBridgeConnected(snapshot: LinkSnapshot): Boolean {
+        return snapshot.kind == LinkKind.WIRED ||
+            snapshot.kind == LinkKind.WIRELESS ||
+            snapshot.kind == LinkKind.REMOTE_LAN
+    }
+
+    fun isLocalVirtualUrl(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        val uri = parseSafeUri(url) ?: return false
+        val scheme = uri.scheme?.lowercase(Locale.US) ?: return false
+        if (scheme != "https") return false
+        if (!uri.userInfo.isNullOrEmpty()) return false
+        val host = uri.host?.lowercase(Locale.US) ?: return false
+        if (host != PORTAL_HOST) return false
+        if (uri.port != -1 && uri.port != 443) return false
+        val rawPath = uri.rawPath ?: return false
+        return rawPath.startsWith(LOCAL_VIRTUAL_PREFIX)
+    }
+
+    fun extractBridgeApiPath(url: String?): String? {
+        if (!isLocalVirtualUrl(url)) return null
+        val uri = parseSafeUri(url!!) ?: return null
+        val rawPath = uri.rawPath ?: return null
+        if (hasUnsafePathArtifacts(rawPath)) return null
+
+        val subPath = "/" + rawPath.removePrefix(LOCAL_VIRTUAL_PREFIX).trimStart('/')
+        if (hasUnsafePathArtifacts(subPath)) return null
+
+        val validEndpoint = when {
+            subPath in ALLOWED_EXACT_PATHS -> true
+            subPath.startsWith("/api/conversation/") -> {
+                val idPart = subPath.removePrefix("/api/conversation/")
+                idPart.isNotEmpty() &&
+                    !idPart.contains('/') &&
+                    idPart != "." &&
+                    idPart != ".." &&
+                    SAFE_CONVERSATION_ID_REGEX.matches(idPart)
+            }
+            else -> false
+        }
+        if (!validEndpoint) return null
+
+        val rawQuery = uri.rawQuery
+        if (rawQuery != null && hasUnsafeQueryArtifacts(rawQuery)) return null
+        return if (rawQuery.isNullOrEmpty()) subPath else "$subPath?$rawQuery"
+    }
+
+    internal fun routeVirtualRequest(
+        url: String?,
+        method: String?,
+        isForMainFrame: Boolean,
+        bridgeConnected: Boolean,
+        fetcher: BridgeHttpFetcher
+    ): LocalRouteResult? {
+        if (url.isNullOrBlank() || isForMainFrame) return null
+        if (!isLocalVirtualUrl(url)) return null
+
+        val upperMethod = method?.trim()?.uppercase(Locale.US) ?: "GET"
+        if (upperMethod == "OPTIONS") {
+            return LocalRouteResult(
+                statusCode = 204,
+                reasonPhrase = "No Content",
+                contentType = "text/plain",
+                headers = OPTIONS_HEADERS,
+                body = ""
+            )
+        }
+
+        if (upperMethod != "GET" && upperMethod != "HEAD") {
+            return LocalRouteResult(
+                statusCode = 405,
+                reasonPhrase = "Method Not Allowed",
+                contentType = "application/json",
+                headers = JSON_HEADERS,
+                body = """{"ok":false,"error":"method_not_allowed","fallback":"cloud"}"""
+            )
+        }
+
+        val bridgePath = extractBridgeApiPath(url)
+            ?: return LocalRouteResult(
+                statusCode = 404,
+                reasonPhrase = "Not Found",
+                contentType = "application/json",
+                headers = JSON_HEADERS,
+                body = """{"ok":false,"error":"not_found","fallback":"cloud"}"""
+            )
+
+        if (!bridgeConnected) {
+            return fallback503Result()
+        }
+
+        val isHead = upperMethod == "HEAD"
+        val httpResult = try {
+            fetcher.get(bridgePath, BRIDGE_TIMEOUT_MS)
+        } catch (_: Throwable) {
+            return fallback503Result()
+        }
+
+        val status = httpResult.statusCode
+        val trimmedBody = httpResult.body.trim()
+        return when {
+            status in 200..299 && (isHead || isValidJsonPayload(trimmedBody)) -> LocalRouteResult(
+                statusCode = 200,
+                reasonPhrase = "OK",
+                contentType = "application/json",
+                headers = JSON_HEADERS,
+                body = if (isHead) "" else trimmedBody
+            )
+            (status == 400 || status == 404) && (isHead || isValidJsonPayload(trimmedBody)) -> LocalRouteResult(
+                statusCode = status,
+                reasonPhrase = if (status == 400) "Bad Request" else "Not Found",
+                contentType = "application/json",
+                headers = JSON_HEADERS,
+                body = if (isHead) "" else trimmedBody
+            )
+            else -> fallback503Result()
+        }
+    }
+
+    fun shouldInterceptRequest(context: Context, request: WebResourceRequest?): WebResourceResponse? {
+        if (request == null) return null
+        val url = request.url?.toString() ?: return null
+        if (!isLocalVirtualUrl(url)) return null
+
+        val connected = isBridgeConnected(LocalChannelMultiplexer.currentSnapshot)
+        val routed = routeVirtualRequest(
+            url = url,
+            method = request.method,
+            isForMainFrame = request.isForMainFrame,
+            bridgeConnected = connected,
+            fetcher = BridgeHttpFetcher { path, timeoutMs ->
+                LocalChannelMultiplexer.openBridgeHttpConnection(context, path, timeoutMs)
+            }
+        ) ?: return null
+
+        val bytes = if (routed.body.isEmpty()) ByteArray(0) else routed.body.toByteArray(Charsets.UTF_8)
+        val encoding = if (routed.statusCode == 204) null else "UTF-8"
+        return WebResourceResponse(
+            routed.contentType,
+            encoding,
+            routed.statusCode,
+            routed.reasonPhrase,
+            routed.headers,
+            ByteArrayInputStream(bytes)
+        )
+    }
+
+    fun buildAcceleratorJs(bridgeConnected: Boolean): String {
+        val stateLiteral = if (bridgeConnected) "true" else "false"
+        return """
+(function() {
+    try {
+        var host = window.location && window.location.hostname ? String(window.location.hostname).toLowerCase() : '';
+        if (host !== '$PORTAL_HOST') return;
+
+        window.__agyLocalBridgeConnected = $stateLiteral;
+        if (window.__agyLocalAccelInstalled) return;
+        window.__agyLocalAccelInstalled = true;
+
+        var LOCAL_PREFIX = 'https://$PORTAL_HOST/__agy_local/api';
+        var origFetch = typeof window.fetch === 'function' ? window.fetch.bind(window) : null;
+        if (!origFetch) return;
+
+        var localTaskIds = Object.create(null);
+        var localTaskMeta = Object.create(null);
+
+        function parseLocalJson(resp) {
+            if (!resp) return Promise.resolve(null);
+            if (resp.status === 503) {
+                window.__agyLocalBridgeConnected = false;
+                return Promise.resolve(null);
+            }
+            if (!resp.ok) return Promise.resolve(null);
+            return resp.json().catch(function() { return null; });
+        }
+
+        function fetchLocalJson(apiPath) {
+            return origFetch(LOCAL_PREFIX + apiPath, {
+                method: 'GET',
+                cache: 'no-store',
+                credentials: 'same-origin'
+            }).then(parseLocalJson).catch(function() { return null; });
+        }
+
+        function toIsoTimestamp(raw) {
+            if (typeof raw === 'string' && raw.length >= 10) return raw;
+            if (typeof raw === 'number' && isFinite(raw) && raw > 0) {
+                try { return new Date(raw).toISOString(); } catch (e) {}
+            }
+            return new Date().toISOString();
+        }
+
+        function mapItemToTask(agentPrefix, item) {
+            var cid = item && item.id ? String(item.id) : '';
+            if (!cid) return null;
+            var ts = toIsoTimestamp(item.lastModifiedTime);
+            var mapped = {
+                name: agentPrefix + '/tasks/' + cid,
+                title: (item.title && String(item.title).trim()) ? String(item.title) : 'New conversation',
+                labels: {
+                    'agy-cascade-id': cid,
+                    'agy-local-source': String(item.source || 'db+jsonl')
+                },
+                createTime: ts,
+                updateTime: ts,
+                statusUpdateTime: ts,
+                status: 'IDLE'
+            };
+            localTaskIds[cid] = true;
+            localTaskMeta[cid] = mapped;
+            return mapped;
+        }
+
+        function extractCascadeId(task) {
+            if (!task || typeof task !== 'object') return '';
+            if (task.labels && task.labels['agy-cascade-id']) {
+                return String(task.labels['agy-cascade-id']);
+            }
+            var name = task.name ? String(task.name) : '';
+            var idx = name.lastIndexOf('/tasks/');
+            return idx >= 0 ? name.substring(idx + 7) : '';
+        }
+
+        function mergeTasks(agentPrefix, cloudJson, localItems) {
+            var cloudTasks = (cloudJson && Array.isArray(cloudJson.tasks)) ? cloudJson.tasks.slice() : [];
+            var seen = Object.create(null);
+            for (var i = 0; i < cloudTasks.length; i++) {
+                var cid = extractCascadeId(cloudTasks[i]);
+                if (cid) seen[cid] = true;
+            }
+            for (var j = 0; j < localItems.length; j++) {
+                var item = localItems[j];
+                var id = item && item.id ? String(item.id) : '';
+                if (!id) continue;
+                var taskObj = mapItemToTask(agentPrefix, item);
+                if (taskObj && !seen[id]) {
+                    seen[id] = true;
+                    cloudTasks.push(taskObj);
+                }
+            }
+            var out = {};
+            if (cloudJson && typeof cloudJson === 'object') {
+                for (var k in cloudJson) {
+                    if (Object.prototype.hasOwnProperty.call(cloudJson, k)) out[k] = cloudJson[k];
+                }
+            }
+            out.tasks = cloudTasks;
+            return out;
+        }
+
+        function buildSseFromConversation(conv) {
+            var steps = conv && Array.isArray(conv.steps) ? conv.steps : [];
+            var events = [];
+            var baseMicros = Date.now() * 1000;
+            for (var i = 0; i < steps.length; i++) {
+                var step = steps[i] || {};
+                var text = step.content != null ? String(step.content) : '';
+                var stepType = step.type ? String(step.type).toUpperCase() : '';
+                var tools = Array.isArray(step.tools) && step.tools.length > 0
+                    ? '\n\n[Tools: ' + step.tools.join(', ') + ']'
+                    : '';
+                var payloadStep = stepType === 'USER_INPUT'
+                    ? { userInput: { contentList: { contents: [ { text: { text: text } } ] } } }
+                    : { modelOutput: { content: [ { text: { text: text + tools } } ] } };
+                events.push({
+                    seqNum: String(i + 1),
+                    timestampMicros: String(baseMicros + i),
+                    eventId: 'local-' + String(i + 1),
+                    step: payloadStep
+                });
+            }
+            return 'data: ' + JSON.stringify({ events: events, taskCompleted: true }) + '\n\n';
+        }
+
+        function makeJsonResponse(obj) {
+            return new Response(JSON.stringify(obj), {
+                status: 200,
+                headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }
+            });
+        }
+
+        window.__agyLocalAccel = {
+            ping: function() { return fetchLocalJson('/ping'); },
+            listConversations: function(q, limit) {
+                var lim = typeof limit === 'number' && limit > 0 ? Math.floor(limit) : 50;
+                var query = '/conversations?limit=' + lim + (q ? '&q=' + encodeURIComponent(String(q)) : '');
+                return fetchLocalJson(query);
+            },
+            getConversation: function(id) {
+                if (!id) return Promise.resolve(null);
+                return fetchLocalJson('/conversation/' + encodeURIComponent(String(id)) + '?limitBytes=131072');
+            }
+        };
+
+        window.fetch = function(input, init) {
+            try {
+                if (!window.__agyLocalBridgeConnected) {
+                    return origFetch.apply(this, arguments);
+                }
+                var method = (init && init.method)
+                    ? String(init.method).toUpperCase()
+                    : (input && typeof input === 'object' && input.method ? String(input.method).toUpperCase() : 'GET');
+                if (method !== 'GET') {
+                    return origFetch.apply(this, arguments);
+                }
+                var urlStr = typeof input === 'string'
+                    ? input
+                    : (input && typeof input === 'object'
+                        ? (input.url ? String(input.url) : (input.href ? String(input.href) : ''))
+                        : '');
+                if (!urlStr || urlStr.indexOf('https://') !== 0) {
+                    return origFetch.apply(this, arguments);
+                }
+
+                var parsed = null;
+                try { parsed = new URL(urlStr); } catch (e) { return origFetch.apply(this, arguments); }
+                var apiHost = parsed.hostname ? parsed.hostname.toLowerCase() : '';
+                if (!/^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?[.-])*aiplatform(?:[.-][a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\.googleapis\.com$/i.test(apiHost)) {
+                    return origFetch.apply(this, arguments);
+                }
+
+                var path = parsed.pathname || '';
+                var listMatch = /^\/v1beta1\/(projects\/[^/]+\/locations\/[^/]+\/agents\/[^/]+)\/tasks$/.exec(path);
+                if (listMatch && !parsed.searchParams.get('pageToken')) {
+                    var agentPrefix = listMatch[1];
+                    var cloudPromise = origFetch.apply(this, arguments);
+                    var localPromise = fetchLocalJson('/conversations?limit=50');
+
+                    return localPromise.then(function(localJson) {
+                        if (!localJson || !localJson.ok || !Array.isArray(localJson.items) || localJson.items.length === 0) {
+                            return cloudPromise;
+                        }
+                        var timeoutPromise = new Promise(function(resolve) {
+                            setTimeout(function() { resolve('__TIMEOUT__'); }, 350);
+                        });
+                        return Promise.race([
+                            cloudPromise.then(function(res) { return res; }).catch(function() { return null; }),
+                            timeoutPromise
+                        ]).then(function(raceWinner) {
+                            if (raceWinner && raceWinner !== '__TIMEOUT__' && raceWinner.ok) {
+                                return raceWinner.clone().json().then(function(cloudJson) {
+                                    return makeJsonResponse(mergeTasks(agentPrefix, cloudJson, localJson.items));
+                                }).catch(function() {
+                                    return raceWinner;
+                                });
+                            }
+                            var mapped = [];
+                            for (var i = 0; i < localJson.items.length; i++) {
+                                var t = mapItemToTask(agentPrefix, localJson.items[i]);
+                                if (t) mapped.push(t);
+                            }
+                            if (mapped.length === 0) {
+                                return (raceWinner && raceWinner !== '__TIMEOUT__') ? raceWinner : cloudPromise;
+                            }
+                            return makeJsonResponse({ tasks: mapped });
+                        });
+                    }).catch(function() {
+                        return cloudPromise;
+                    });
+                }
+
+                var streamMatch = /^\/v1beta1\/(projects\/[^/]+\/locations\/[^/]+\/agents\/[^/]+\/tasks\/([^/:]+)):stream$/.exec(path);
+                if (streamMatch) {
+                    var streamTaskId = streamMatch[2];
+                    var origArgs = arguments;
+                    var selfCtx = this;
+                    return fetchLocalJson('/conversation/' + encodeURIComponent(streamTaskId) + '?limitBytes=131072').then(function(conv) {
+                        if (conv && conv.ok && Array.isArray(conv.steps) && conv.steps.length > 0) {
+                            return new Response(buildSseFromConversation(conv), {
+                                status: 200,
+                                headers: {
+                                    'Content-Type': 'text/event-stream; charset=utf-8',
+                                    'Cache-Control': 'no-store'
+                                }
+                            });
+                        }
+                        return origFetch.apply(selfCtx, origArgs);
+                    }).catch(function() {
+                        return origFetch.apply(selfCtx, origArgs);
+                    });
+                }
+
+                var taskMatch = /^\/v1beta1\/(projects\/[^/]+\/locations\/[^/]+\/agents\/[^/]+)\/tasks\/([^/:]+)$/.exec(path);
+                if (taskMatch) {
+                    var singleAgent = taskMatch[1];
+                    var singleId = taskMatch[2];
+                    if (localTaskIds[singleId] && localTaskMeta[singleId]) {
+                        return Promise.resolve(makeJsonResponse(localTaskMeta[singleId]));
+                    }
+                    var singleArgs = arguments;
+                    var singleCtx = this;
+                    return fetchLocalJson('/conversation/' + encodeURIComponent(singleId) + '?limitBytes=65536').then(function(conv) {
+                        if (conv && conv.ok) {
+                            var taskObj = mapItemToTask(singleAgent, {
+                                id: conv.id || singleId,
+                                title: conv.title,
+                                source: 'db+jsonl'
+                            });
+                            if (taskObj) return makeJsonResponse(taskObj);
+                        }
+                        return origFetch.apply(singleCtx, singleArgs);
+                    }).catch(function() {
+                        return origFetch.apply(singleCtx, singleArgs);
+                    });
+                }
+
+                return origFetch.apply(this, arguments);
+            } catch (e) {
+                return origFetch.apply(this, arguments);
+            }
+        };
+    } catch (e) {}
+})();
+        """.trimIndent()
+    }
+
+    private fun fallback503Result(): LocalRouteResult {
+        return LocalRouteResult(
+            statusCode = 503,
+            reasonPhrase = "Service Unavailable",
+            contentType = "application/json",
+            headers = JSON_HEADERS,
+            body = FALLBACK_CLOUD_BODY
+        )
+    }
+
+    private fun isValidJsonPayload(trimmed: String): Boolean {
+        if (trimmed.isEmpty()) return false
+        return (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+            (trimmed.startsWith("[") && trimmed.endsWith("]"))
+    }
+
+    private fun parseSafeUri(raw: String): URI? {
+        for (ch in raw) {
+            if (ch == '\u0000' || ch == '\\' || ch.code < 0x20 || ch.code == 0x7F) return null
+        }
+        return try {
+            URI(raw.trim())
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun hasUnsafePathArtifacts(path: String): Boolean {
+        if (path.contains("..") || path.contains('\\') || path.contains('\u0000')) return true
+        val lower = path.lowercase(Locale.US)
+        if (lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") || lower.contains("%00")) {
+            return true
+        }
+        return false
+    }
+
+    private fun hasUnsafeQueryArtifacts(query: String): Boolean {
+        for (ch in query) {
+            if (ch == '\u0000' || ch.code < 0x20 || ch.code == 0x7F) return true
+        }
+        return query.lowercase(Locale.US).contains("%00")
+    }
+}
