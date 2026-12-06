@@ -395,11 +395,35 @@ class TunnelTCPHandler(socketserver.BaseRequestHandler):
                 pass
             return
 
+        # If an older app version (e.g. v1.4.0) visits :8765/ directly, DO NOT redirect to bare
+        # https://antigravity.google.com/ (which drops /u/N/ and bounces to primary account u/0!).
+        # Instead offer 1-tap instant LAN OTA upgrade to v1.7.0+ while preserving history!
+        upgrade_html = (
+            "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+            "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+            "<style>body{background:#0f172a;color:#f8fafc;font-family:sans-serif;display:flex;"
+            "flex-direction:column;align-items:center;justify-content:center;height:100vh;margin:0;padding:24px;text-align:center}"
+            "a.btn{background:#22c55e;color:#052e16;font-weight:700;padding:14px 24px;border-radius:10px;"
+            "text-decoration:none;margin-top:18px;display:inline-block}"
+            "button.back{background:#1e293b;color:#94a3b8;border:1px solid #334155;padding:10px 18px;"
+            "border-radius:8px;margin-top:14px}</style></head><body>"
+            "<h3>⚡ 本地高速隧道已升级为全自动无感模式</h3>"
+            "<p style='color:#94a3b8;font-size:14px;line-height:1.6'>当前手机安装的还是旧版页面切换包。<br>"
+            "请点下方按钮秒装最新版（100% 原版界面 + 锁死子账号不跳回主号 + 以后全自动推送更新）：</p>"
+            "<a class='btn' href='/api/apk'>⬇️ 0.3秒覆盖安装最新版 APK</a>"
+            "<button class='back' onclick='history.back()'>返回上一页</button>"
+            "</body></html>"
+        ).encode("utf-8")
         try:
-            client.sendall(
-                b"HTTP/1.1 302 Found\r\n"
-                b"Location: https://antigravity.google.com/\r\n"
-                b"Connection: close\r\n\r\n"
+            self.request.sendall(
+                (
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: text/html; charset=utf-8\r\n"
+                    f"Content-Length: {len(upgrade_html)}\r\n"
+                    "Cache-Control: no-store\r\n"
+                    "Connection: close\r\n\r\n"
+                ).encode("latin-1")
+                + upgrade_html
             )
         except OSError:
             pass

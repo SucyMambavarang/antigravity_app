@@ -54,6 +54,7 @@ class MainActivity : ComponentActivity() {
     companion object {
         private const val PREFS_NAME = "antigravity_prefs"
         private const val KEY_SESSION_URL = "session_target_url"
+        private const val KEY_ACCOUNT_USER_INDEX = "locked_google_authuser_index"
         private const val KEY_LAST_ACTIVE_URL = "session_last_active_url"
         private const val KEY_LOCAL_URL = "local_bridge_target_url"
         private const val KEY_KEEPALIVE_ENABLED = "keepalive_forever_enabled"
@@ -294,12 +295,52 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun getCleanOfficialPortalUrl(): String {
+        val lockedIdx = getLockedAccountIndex()
+        if (lockedIdx != null && lockedIdx >= 0) {
+            return buildAccountPortalUrl(lockedIdx)
+        }
         val saved = getSavedSessionUrl()
         if (!saved.isNullOrBlank() && !isLocalBridgePageUrl(saved)) {
+            extractAccountIndexFromUrl(saved)?.let { idx ->
+                saveLockedAccountIndex(idx)
+                return buildAccountPortalUrl(idx)
+            }
             return saved
         }
         saveSessionUrl(DEFAULT_TEMPLATE_URL)
         return DEFAULT_TEMPLATE_URL
+    }
+
+    private fun buildAccountPortalUrl(index: Int): String {
+        return "https://antigravity.google.com/u/$index/"
+    }
+
+    private fun getLockedAccountIndex(): Int? {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (!prefs.contains(KEY_ACCOUNT_USER_INDEX)) return null
+        val v = prefs.getInt(KEY_ACCOUNT_USER_INDEX, -1)
+        return if (v >= 0) v else null
+    }
+
+    private fun saveLockedAccountIndex(index: Int) {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit()
+            .putInt(KEY_ACCOUNT_USER_INDEX, index)
+            .putString(KEY_SESSION_URL, buildAccountPortalUrl(index))
+            .apply()
+    }
+
+    private fun extractAccountIndexFromUrl(url: String?): Int? {
+        if (url.isNullOrBlank()) return null
+        // Match /u/0, /u/6/, etc. (with OR without trailing slash!)
+        Regex("""/u/(\d+)(?:/|$|\?|#)""").find(url)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let {
+            return it
+        }
+        // Match ?authuser=6 or &authuser=6
+        Regex("""[?&]authuser=(\d+)""").find(url)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let {
+            return it
+        }
+        return null
     }
 
     /**
@@ -893,20 +934,28 @@ class MainActivity : ComponentActivity() {
         val url = currentUrl ?: return
         if (!url.startsWith("http://") && !url.startsWith("https://")) return
         if (isLocalBridgePageUrl(url)) return
+
+        // Capture explicit /u/N or ?authuser=N even during Google AccountChooser handoff!
+        if (url.contains("antigravity.google.com")) {
+            extractAccountIndexFromUrl(url)?.let { idx ->
+                saveLockedAccountIndex(idx)
+            }
+        }
+
         if (url.contains("/signin/") || url.contains("/oauth") || url.contains("accounts.google.com")) {
             return
         }
 
         saveLastActiveUrl(url)
 
+        // IMPORTANT: Never overwrite KEY_SESSION_URL back to primary /u/0 when an internal SPA URL omits /u/!
         if (url.startsWith("https://antigravity.google.com")) {
-            val baseAccountUrl = if (url.contains("/u/")) {
-                val match = Regex("""(https://antigravity\.google\.com/u/\d+/)""").find(url)
-                match?.value ?: DEFAULT_TEMPLATE_URL
-            } else {
-                DEFAULT_TEMPLATE_URL
+            val explicitIdx = extractAccountIndexFromUrl(url)
+            if (explicitIdx != null) {
+                saveLockedAccountIndex(explicitIdx)
+            } else if (getSavedSessionUrl().isNullOrBlank()) {
+                saveSessionUrl(DEFAULT_TEMPLATE_URL)
             }
-            saveSessionUrl(baseAccountUrl)
         }
     }
 
@@ -1129,8 +1178,57 @@ class MainActivity : ComponentActivity() {
         }
         optionsBox.addView(checkOtaBtn)
 
+        val accountSlotLabel = TextView(context).apply {
+            val curIdx = getLockedAccountIndex()
+            val suffix = if (curIdx != null) " (已锁定 u/$curIdx，切换链路绝不跳回主号)" else " (点击数字秒切并锁定对应谷歌子号)"
+            text = "👤 谷歌多账号槽位锁定$suffix"
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#93C5FD"))
+            setPadding(0, dp(4), 0, dp(6))
+        }
+        optionsBox.addView(accountSlotLabel)
+
+        val slotRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            weightSum = 7f
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(8) }
+        }
+        val currentLockedIdx = getLockedAccountIndex()
+        for (slotIdx in 0..6) {
+            val isSelected = (currentLockedIdx == slotIdx)
+            slotRow.addView(TextView(context).apply {
+                text = "u/$slotIdx"
+                textSize = 12f
+                gravity = Gravity.CENTER
+                setTypeface(null, if (isSelected) Typeface.BOLD else Typeface.NORMAL)
+                setTextColor(Color.parseColor(if (isSelected) "#FFFFFF" else "#94A3B8"))
+                setPadding(0, dp(7), 0, dp(7))
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginStart = dp(2)
+                    marginEnd = dp(2)
+                }
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor(if (isSelected) "#2563EB" else "#0F172A"))
+                    cornerRadius = 6 * density
+                    setStroke((1 * density).toInt().coerceAtLeast(1), Color.parseColor(if (isSelected) "#60A5FA" else "#334155"))
+                }
+                setOnClickListener {
+                    saveLockedAccountIndex(slotIdx)
+                    val targetPortal = buildAccountPortalUrl(slotIdx)
+                    saveLastActiveUrl(targetPortal)
+                    dialog.dismiss()
+                    webView.loadUrl(targetPortal)
+                    applyImmersiveFullScreen()
+                }
+            })
+        }
+        optionsBox.addView(slotRow)
+
         val switchAccountBtn = TextView(context).apply {
-            text = "🔄 切换谷歌账号 (Switch Google Account)"
+            text = "🔄 打开谷歌账号选择器 (AccountChooser 添加/选号)"
             textSize = 12.5f
             setTextColor(Color.parseColor("#38BDF8"))
             setPadding(dp(12), dp(8), dp(12), dp(8))
@@ -1143,8 +1241,8 @@ class MainActivity : ComponentActivity() {
             isFocusable = true
             setOnClickListener {
                 dialog.dismiss()
+                // Do NOT reset KEY_SESSION_URL to u/0 before choosing; let the chosen ?authuser=N update it!
                 val chooserUrl = "https://accounts.google.com/AccountChooser?continue=https://antigravity.google.com/"
-                saveSessionUrl(DEFAULT_TEMPLATE_URL)
                 webView.loadUrl(chooserUrl)
                 applyImmersiveFullScreen()
             }
@@ -1366,6 +1464,31 @@ class MainActivity : ComponentActivity() {
                 val uri = request?.url ?: return false
                 val scheme = uri.scheme?.lowercase() ?: return false
                 if (scheme == "http" || scheme == "https") {
+                    val urlStr = uri.toString()
+                    // Capture explicit ?authuser=N from AccountChooser redirect and convert directly to /u/N/
+                    if (uri.host?.equals("antigravity.google.com", ignoreCase = true) == true) {
+                        val explicitAuthUser = uri.getQueryParameter("authuser")?.toIntOrNull()
+                        if (explicitAuthUser != null) {
+                            saveLockedAccountIndex(explicitAuthUser)
+                            if (uri.path.isNullOrEmpty() || uri.path == "/") {
+                                view?.loadUrl(buildAccountPortalUrl(explicitAuthUser))
+                                return true
+                            }
+                        } else {
+                            extractAccountIndexFromUrl(urlStr)?.let { idx ->
+                                saveLockedAccountIndex(idx)
+                            }
+                            // Prevent bare root redirect ("https://antigravity.google.com/") from bouncing user back to primary /u/0/!
+                            val lockedIdx = getLockedAccountIndex()
+                            if (lockedIdx != null && lockedIdx > 0 &&
+                                (uri.path.isNullOrEmpty() || uri.path == "/") &&
+                                uri.query.isNullOrEmpty()
+                            ) {
+                                view?.loadUrl(buildAccountPortalUrl(lockedIdx))
+                                return true
+                            }
+                        }
+                    }
                     return false
                 }
                 return try {
