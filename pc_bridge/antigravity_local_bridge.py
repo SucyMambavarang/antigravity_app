@@ -1661,7 +1661,7 @@ class TunnelTCPHandler(socketserver.BaseRequestHandler):
         conn: Optional[http.client.HTTPConnection] = None
         try:
             is_stream = "connect+" in content_type.lower()
-            conn = http.client.HTTPConnection("127.0.0.1", ls_port, timeout=300 if is_stream else 30)
+            conn = http.client.HTTPConnection("127.0.0.1", ls_port, timeout=None if is_stream else 30)
             req_headers = {
                 "Content-Type": content_type,
                 "Connect-Protocol-Version": connect_ver,

@@ -326,6 +326,8 @@ object LocalChannelMultiplexer {
                 try { sock.close() } catch (_: Exception) {}
                 return null
             }
+            // Clear read timeout once headers arrive so long-lived Connect streams stay open indefinitely
+            try { sock.soTimeout = 0 } catch (_: Exception) {}
             val headerStr = String(headerBytes, Charsets.ISO_8859_1)
             val lines = headerStr.split("\r\n")
             val statusParts = lines.firstOrNull()?.split(" ", limit = 3) ?: run {
