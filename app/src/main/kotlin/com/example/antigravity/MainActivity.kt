@@ -48,6 +48,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.launch
 import java.net.URLEncoder
@@ -1408,6 +1410,20 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }, "__agyLocalRpc")
+
+        try {
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                val initBridgeConnected = TransparentHistoryAccelerator.isBridgeConnected(
+                    LocalChannelMultiplexer.currentSnapshot
+                )
+                WebViewCompat.addDocumentStartJavaScript(
+                    targetWebView,
+                    TransparentHistoryAccelerator.buildAcceleratorJs(initBridgeConnected),
+                    setOf("https://${AccountSessionGuard.PORTAL_HOST}")
+                )
+            }
+        } catch (_: Throwable) {
+        }
 
         targetWebView.webViewClient = object : WebViewClient() {
             private fun injectPortalScripts(view: WebView?, url: String?) {
