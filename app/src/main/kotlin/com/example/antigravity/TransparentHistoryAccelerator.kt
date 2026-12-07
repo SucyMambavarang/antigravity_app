@@ -6,6 +6,7 @@ import android.webkit.WebResourceResponse
 import java.io.ByteArrayInputStream
 import java.net.URI
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 internal data class LocalRouteResult(
     val statusCode: Int,
@@ -58,10 +59,27 @@ object TransparentHistoryAccelerator {
 
     private val OPTIONS_HEADERS = mapOf(
         "Access-Control-Allow-Origin" to "*",
-        "Access-Control-Allow-Methods" to "GET, HEAD, OPTIONS",
-        "Access-Control-Allow-Headers" to "Content-Type",
+        "Access-Control-Allow-Methods" to "GET, POST, HEAD, OPTIONS",
+        "Access-Control-Allow-Headers" to "Content-Type, Connect-Protocol-Version, X-Agy-Req-Id",
         "Cache-Control" to "no-store"
     )
+
+    private const val MAX_STASHED_BODY_BYTES = 8 * 1024 * 1024
+    private const val MAX_STASHED_ENTRIES = 64
+    private val stashedBodies = ConcurrentHashMap<String, ByteArray>()
+
+    fun stashRequestBody(reqId: String, bytes: ByteArray) {
+        if (reqId.isBlank() || bytes.size > MAX_STASHED_BODY_BYTES) return
+        if (stashedBodies.size >= MAX_STASHED_ENTRIES) {
+            stashedBodies.clear()
+        }
+        stashedBodies[reqId] = bytes
+    }
+
+    fun takeRequestBody(reqId: String?): ByteArray? {
+        if (reqId.isNullOrBlank()) return null
+        return stashedBodies.remove(reqId)
+    }
 
     fun isBridgeConnected(snapshot: LinkSnapshot): Boolean {
         return snapshot.kind == LinkKind.WIRED ||
@@ -100,6 +118,10 @@ object TransparentHistoryAccelerator {
                     idPart != "." &&
                     idPart != ".." &&
                     SAFE_CONVERSATION_ID_REGEX.matches(idPart)
+            }
+            subPath.startsWith("/api/ls/") -> {
+                val rpcPart = subPath.removePrefix("/api/ls/")
+                rpcPart.isNotEmpty() && !rpcPart.contains("..")
             }
             else -> false
         }
@@ -188,6 +210,63 @@ object TransparentHistoryAccelerator {
         if (!isLocalVirtualUrl(url)) return null
 
         val connected = isBridgeConnected(LocalChannelMultiplexer.currentSnapshot)
+        val upperMethod = request.method?.trim()?.uppercase(Locale.US) ?: "GET"
+        val apiPath = extractBridgeApiPath(url)
+        if (upperMethod == "POST" && apiPath != null && apiPath.startsWith("/api/ls/") && !request.isForMainFrame) {
+            if (!connected) {
+                val fb = fallback503Result()
+                return WebResourceResponse(
+                    fb.contentType,
+                    "UTF-8",
+                    fb.statusCode,
+                    fb.reasonPhrase,
+                    fb.headers,
+                    ByteArrayInputStream(fb.body.toByteArray(Charsets.UTF_8))
+                )
+            }
+            val reqId = request.requestHeaders?.entries
+                ?.firstOrNull { it.key.equals("X-Agy-Req-Id", ignoreCase = true) }
+                ?.value
+            val bodyBytes = takeRequestBody(reqId) ?: ByteArray(0)
+            val contentType = request.requestHeaders?.entries
+                ?.firstOrNull { it.key.equals("Content-Type", ignoreCase = true) }
+                ?.value ?: "application/proto"
+            val connectVer = request.requestHeaders?.entries
+                ?.firstOrNull { it.key.equals("Connect-Protocol-Version", ignoreCase = true) }
+                ?.value ?: "1"
+            val streamRes = LocalChannelMultiplexer.openBridgeStreamingPost(
+                context = context,
+                path = apiPath,
+                contentType = contentType,
+                connectProtocolVersion = connectVer,
+                body = bodyBytes,
+                timeoutMs = 60000
+            )
+            if (streamRes == null || streamRes.statusCode == 503) {
+                streamRes?.let { try { it.inputStream.close() } catch (_: Exception) {} }
+                val fb = fallback503Result()
+                return WebResourceResponse(
+                    fb.contentType,
+                    "UTF-8",
+                    fb.statusCode,
+                    fb.reasonPhrase,
+                    fb.headers,
+                    ByteArrayInputStream(fb.body.toByteArray(Charsets.UTF_8))
+                )
+            }
+            val respHeaders = LinkedHashMap(streamRes.headers)
+            respHeaders["Access-Control-Allow-Origin"] = "*"
+            respHeaders["Cache-Control"] = "no-store"
+            return WebResourceResponse(
+                streamRes.contentType,
+                null,
+                streamRes.statusCode,
+                streamRes.reasonPhrase,
+                respHeaders,
+                streamRes.inputStream
+            )
+        }
+
         val routed = routeVirtualRequest(
             url = url,
             method = request.method,
@@ -474,6 +553,230 @@ object TransparentHistoryAccelerator {
                 return origFetch.apply(this, arguments);
             }
         };
+
+        // Direct local LanguageServer router for Remote Control MessagePort RPCs
+        if (!window.__agyMcRouterInstalled && typeof window.MessageChannel === 'function') {
+            window.__agyMcRouterInstalled = true;
+            var OrigMessageChannel = window.MessageChannel;
+            var localReqSeq = 0;
+
+            function uint8ToBase64(u8) {
+                if (!u8 || !u8.length) return '';
+                var parts = [];
+                for (var i = 0; i < u8.length; i += 8192) {
+                    var slice = u8.subarray(i, Math.min(i + 8192, u8.length));
+                    parts.push(String.fromCharCode.apply(null, slice));
+                }
+                return btoa(parts.join(''));
+            }
+
+            function wrapConnectEnvelope(u8) {
+                var body = u8 || new Uint8Array(0);
+                var n = body.length;
+                var out = new Uint8Array(5 + n);
+                out[0] = 0;
+                out[1] = (n >>> 24) & 255;
+                out[2] = (n >>> 16) & 255;
+                out[3] = (n >>> 8) & 255;
+                out[4] = n & 255;
+                if (n > 0) out.set(body, 5);
+                return out;
+            }
+
+            function appendBytes(a, b) {
+                if (!a || !a.length) return b;
+                if (!b || !b.length) return a;
+                var merged = new Uint8Array(a.length + b.length);
+                merged.set(a, 0);
+                merged.set(b, a.length);
+                return merged;
+            }
+
+            window.MessageChannel = function() {
+                var mc = new OrigMessageChannel();
+                var p1 = mc.port1;
+                var origHandler = null;
+                var localAborts = Object.create(null);
+
+                function handleLocalOrFallback(ev) {
+                    var d = ev && ev.data;
+                    if (!d || typeof d !== 'object' || typeof d.sessionId !== 'string' || typeof d.id !== 'number') {
+                        return origHandler ? origHandler.call(p1, ev) : undefined;
+                    }
+                    if (d.kind === 'cancel') {
+                        var acCancel = localAborts[d.id];
+                        if (acCancel) {
+                            delete localAborts[d.id];
+                            try { acCancel.abort(); } catch (e) {}
+                            return;
+                        }
+                        return origHandler ? origHandler.call(p1, ev) : undefined;
+                    }
+                    if ((d.kind !== 'unary' && d.kind !== 'stream') ||
+                        !window.__agyLocalBridgeConnected ||
+                        !window.__agyLocalRpc ||
+                        typeof d.path !== 'string' ||
+                        d.path.indexOf('/exa.language_server_pb.') !== 0) {
+                        return origHandler ? origHandler.call(p1, ev) : undefined;
+                    }
+
+                    var reqId = 'ls_' + (++localReqSeq) + '_' + d.id;
+                    var ac = typeof AbortController === 'function' ? new AbortController() : null;
+                    if (ac) localAborts[d.id] = ac;
+
+                    var isStream = (d.kind === 'stream');
+                    var rawBody = d.body instanceof Uint8Array ? d.body : (d.body ? new Uint8Array(d.body) : new Uint8Array(0));
+                    var wireBody = isStream ? wrapConnectEnvelope(rawBody) : rawBody;
+                    try {
+                        window.__agyLocalRpc.stashBody(reqId, uint8ToBase64(wireBody));
+                    } catch (e) {
+                        if (ac) delete localAborts[d.id];
+                        return origHandler ? origHandler.call(p1, ev) : undefined;
+                    }
+
+                    var inCt = (d.headers && (d.headers['content-type'] || d.headers['Content-Type'])) || 'application/proto';
+                    var reqHeaders = {
+                        'Content-Type': isStream ? 'application/connect+proto' : inCt,
+                        'Connect-Protocol-Version': '1',
+                        'X-Agy-Req-Id': reqId
+                    };
+
+                    var emittedAny = false;
+                    origFetch(LOCAL_PREFIX + '/ls' + d.path, {
+                        method: 'POST',
+                        headers: reqHeaders,
+                        credentials: 'same-origin',
+                        cache: 'no-store',
+                        signal: ac ? ac.signal : undefined
+                    }).then(function(resp) {
+                        if (!resp || resp.status === 503 || resp.status === 502) {
+                            throw new Error('local_ls_unavailable');
+                        }
+                        var outHeaders = {};
+                        resp.headers.forEach(function(v, k) { outHeaders[k] = v; });
+
+                        if (!isStream) {
+                            return resp.arrayBuffer().then(function(ab) {
+                                if (ac && ac.signal.aborted) return;
+                                var bytes = new Uint8Array(ab);
+                                if (!resp.ok) {
+                                    var errMsg = '';
+                                    try { errMsg = new TextDecoder().decode(bytes); } catch (e) {}
+                                    p1.postMessage({
+                                        sessionId: d.sessionId,
+                                        id: d.id,
+                                        kind: 'error',
+                                        status: resp.status,
+                                        errorText: errMsg || ('HTTP ' + resp.status)
+                                    });
+                                    return;
+                                }
+                                emittedAny = true;
+                                p1.postMessage({
+                                    sessionId: d.sessionId,
+                                    id: d.id,
+                                    kind: 'data',
+                                    chunk: bytes,
+                                    headers: outHeaders
+                                }, [bytes.buffer]);
+                            });
+                        }
+
+                        if (!resp.body || typeof resp.body.getReader !== 'function') {
+                            throw new Error('no_stream_reader');
+                        }
+                        var reader = resp.body.getReader();
+                        var buf = new Uint8Array(0);
+                        var sentHeaders = false;
+                        var finished = false;
+
+                        function pump() {
+                            return reader.read().then(function(step) {
+                                if (ac && ac.signal.aborted) return;
+                                if (step.value && step.value.length) {
+                                    buf = appendBytes(buf, step.value);
+                                    while (buf.length >= 5) {
+                                        var flags = buf[0];
+                                        var frameLen = ((buf[1] << 24) | (buf[2] << 16) | (buf[3] << 8) | buf[4]) >>> 0;
+                                        if (buf.length < 5 + frameLen) break;
+                                        var framePayload = buf.slice(5, 5 + frameLen);
+                                        buf = buf.slice(5 + frameLen);
+                                        if ((flags & 2) !== 0) {
+                                            finished = true;
+                                            var errObj = null;
+                                            try {
+                                                var txt = new TextDecoder().decode(framePayload);
+                                                var parsed = JSON.parse(txt || '{}');
+                                                if (parsed && parsed.error) errObj = parsed.error;
+                                            } catch (e) {}
+                                            if (errObj) {
+                                                p1.postMessage({
+                                                    sessionId: d.sessionId,
+                                                    id: d.id,
+                                                    kind: 'error',
+                                                    status: 500,
+                                                    errorText: errObj.message || 'stream_error'
+                                                });
+                                            } else {
+                                                p1.postMessage({ sessionId: d.sessionId, id: d.id, kind: 'done' });
+                                            }
+                                            return;
+                                        }
+                                        if (framePayload.length > 0) {
+                                            emittedAny = true;
+                                            var hToSend = sentHeaders ? undefined : outHeaders;
+                                            sentHeaders = true;
+                                            p1.postMessage({
+                                                sessionId: d.sessionId,
+                                                id: d.id,
+                                                kind: 'data',
+                                                chunk: framePayload,
+                                                headers: hToSend
+                                            }, [framePayload.buffer]);
+                                        }
+                                    }
+                                }
+                                if (step.done) {
+                                    if (!finished) {
+                                        p1.postMessage({ sessionId: d.sessionId, id: d.id, kind: 'done' });
+                                    }
+                                    return;
+                                }
+                                return pump();
+                            });
+                        }
+                        return pump();
+                    }).catch(function(err) {
+                        if (ac && ac.signal.aborted) return;
+                        if (!emittedAny && origHandler) {
+                            try { origHandler.call(p1, ev); return; } catch (e) {}
+                        }
+                        p1.postMessage({
+                            sessionId: d.sessionId,
+                            id: d.id,
+                            kind: 'error',
+                            status: 503,
+                            errorText: String(err || 'local_ls_error')
+                        });
+                    }).finally(function() {
+                        if (localAborts[d.id] === ac) delete localAborts[d.id];
+                    });
+                }
+
+                try {
+                    Object.defineProperty(p1, 'onmessage', {
+                        configurable: true,
+                        enumerable: true,
+                        get: function() { return origHandler; },
+                        set: function(fn) {
+                            origHandler = typeof fn === 'function' ? fn : null;
+                            MessagePort.prototype.__lookupSetter__('onmessage').call(p1, origHandler ? handleLocalOrFallback : null);
+                        }
+                    });
+                } catch (e) {}
+                return mc;
+            };
+        }
     } catch (e) {}
 })();
         """.trimIndent()

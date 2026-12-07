@@ -1393,6 +1393,22 @@ class MainActivity : ComponentActivity() {
         cookieManager.setAcceptCookie(true)
         cookieManager.setAcceptThirdPartyCookies(targetWebView, true)
 
+        targetWebView.addJavascriptInterface(object {
+            @android.webkit.JavascriptInterface
+            fun stashBody(reqId: String?, bodyBase64: String?) {
+                if (reqId.isNullOrBlank() || bodyBase64 == null) return
+                try {
+                    val bytes = if (bodyBase64.isEmpty()) {
+                        ByteArray(0)
+                    } else {
+                        android.util.Base64.decode(bodyBase64, android.util.Base64.DEFAULT)
+                    }
+                    TransparentHistoryAccelerator.stashRequestBody(reqId, bytes)
+                } catch (_: Exception) {
+                }
+            }
+        }, "__agyLocalRpc")
+
         targetWebView.webViewClient = object : WebViewClient() {
             private fun injectPortalScripts(view: WebView?, url: String?) {
                 val parsedUri = try {

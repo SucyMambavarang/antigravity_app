@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import hashlib
+import http.client
 import ipaddress
 import json
 import os
@@ -1327,13 +1328,18 @@ class TunnelTCPHandler(socketserver.BaseRequestHandler):
                     is_private_or_local_host(target_host)
                     and target_port == self._resolved_http_port()
                     and just_path.startswith(
-                        ("/api/ping", "/api/update", "/api/apk", "/api/conversations", "/api/conversation/")
+                        ("/api/ping", "/api/update", "/api/apk", "/api/conversations", "/api/conversation/", "/api/ls/")
                     )
                 ):
                     local_path = just_path
 
         if method == "OPTIONS" and (local_path.startswith("/api/") or target.startswith("/")):
             self._send_cors_preflight()
+            return
+
+        # 0b. Direct Local LanguageServer Connect-RPC Relay (`POST /api/ls/<rpc_path>`)
+        if method == "POST" and local_path.startswith("/api/ls/"):
+            self._handle_local_ls_rpc(local_path[len("/api/ls/"):], header_buf)
             return
 
         # 0. O(1) Direct Local Conversation Records API (`GET /api/conversations` & `GET /api/conversation/<id>`)
@@ -1438,6 +1444,140 @@ class TunnelTCPHandler(socketserver.BaseRequestHandler):
             return
 
         client.settimeout(None)
+
+    @staticmethod
+    def _discover_active_language_server() -> Optional[Tuple[int, str]]:
+        daemon_dir = Path.home() / ".gemini" / "antigravity" / "daemon"
+        if not daemon_dir.is_dir():
+            return None
+        try:
+            hub_files = sorted(
+                daemon_dir.glob("hub_*.json"),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+        except OSError:
+            return None
+        for hub_file in hub_files[:12]:
+            try:
+                data = json.loads(hub_file.read_text(encoding="utf-8"))
+                port = int(data.get("httpPort") or 0)
+                csrf = str(data.get("csrfToken") or "")
+                if port <= 0 or not csrf:
+                    continue
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                sock.settimeout(0.25)
+                try:
+                    if sock.connect_ex(("127.0.0.1", port)) == 0:
+                        return (port, csrf)
+                finally:
+                    sock.close()
+            except Exception:
+                continue
+        return None
+
+    def _handle_local_ls_rpc(self, rpc_path: str, header_buf: bytes) -> None:
+        client = self.request
+        sep_idx = header_buf.find(b"\r\n\r\n")
+        raw_headers = header_buf[:sep_idx].decode("latin-1", errors="replace")
+        body_prefix = header_buf[sep_idx + 4:]
+
+        content_length = 0
+        content_type = "application/proto"
+        connect_ver = "1"
+        for line in raw_headers.split("\r\n")[1:]:
+            if ":" not in line:
+                continue
+            k, v = line.split(":", 1)
+            kl = k.strip().lower()
+            vv = v.strip()
+            if kl == "content-length":
+                try:
+                    content_length = max(0, int(vv))
+                except ValueError:
+                    content_length = 0
+            elif kl == "content-type" and vv:
+                content_type = vv
+            elif kl == "connect-protocol-version" and vv:
+                connect_ver = vv
+
+        if content_length > 16 * 1024 * 1024:
+            self._send_json_response("POST", {"ok": False, "error": "payload_too_large"}, "413 Payload Too Large")
+            return
+
+        body_chunks = [body_prefix]
+        received = len(body_prefix)
+        while received < content_length:
+            chunk = client.recv(min(65536, content_length - received))
+            if not chunk:
+                break
+            body_chunks.append(chunk)
+            received += len(chunk)
+        body_bytes = b"".join(body_chunks)[:content_length] if content_length > 0 else b""
+
+        ls_info = self._discover_active_language_server()
+        if not ls_info:
+            self._send_json_response("POST", {"ok": False, "error": "language_server_unavailable"}, "503 Service Unavailable")
+            return
+        ls_port, csrf_token = ls_info
+
+        clean_rpc = "/" + rpc_path.lstrip("/")
+        if ".." in clean_rpc:
+            self._send_json_response("POST", {"ok": False, "error": "invalid_path"}, "400 Bad Request")
+            return
+
+        conn: Optional[http.client.HTTPConnection] = None
+        try:
+            is_stream = "connect+" in content_type.lower()
+            conn = http.client.HTTPConnection("127.0.0.1", ls_port, timeout=300 if is_stream else 30)
+            req_headers = {
+                "Content-Type": content_type,
+                "Connect-Protocol-Version": connect_ver,
+                "x-codeium-csrf-token": csrf_token,
+            }
+            conn.request("POST", clean_rpc, body=body_bytes, headers=req_headers)
+            resp = conn.getresponse()
+            resp_ct = resp.getheader("Content-Type") or content_type
+            status_line = f"{resp.status} {resp.reason or 'OK'}"
+
+            if not is_stream:
+                resp_body = resp.read()
+                hdr = (
+                    f"HTTP/1.1 {status_line}\r\n"
+                    f"Content-Type: {resp_ct}\r\n"
+                    f"Content-Length: {len(resp_body)}\r\n"
+                    "Access-Control-Allow-Origin: *\r\n"
+                    "Cache-Control: no-store\r\n"
+                    "Connection: close\r\n\r\n"
+                ).encode("latin-1")
+                client.sendall(hdr + resp_body)
+            else:
+                hdr = (
+                    f"HTTP/1.1 {status_line}\r\n"
+                    f"Content-Type: {resp_ct}\r\n"
+                    "Transfer-Encoding: chunked\r\n"
+                    "Access-Control-Allow-Origin: *\r\n"
+                    "Cache-Control: no-store\r\n"
+                    "Connection: close\r\n\r\n"
+                ).encode("latin-1")
+                client.sendall(hdr)
+                while True:
+                    chunk = resp.read1(16384) if hasattr(resp, "read1") else resp.read(16384)
+                    if not chunk:
+                        break
+                    client.sendall(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+                client.sendall(b"0\r\n\r\n")
+        except Exception:
+            try:
+                self._send_json_response("POST", {"ok": False, "error": "language_server_error"}, "502 Bad Gateway")
+            except Exception:
+                pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
         upstream_proxy = detect_pc_upstream_proxy()
 
         # 3. HTTPS `CONNECT host:port HTTP/1.1` Tunnel

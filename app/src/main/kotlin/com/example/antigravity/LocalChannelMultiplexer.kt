@@ -13,6 +13,7 @@ import androidx.webkit.WebViewFeature
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.OutputStream
@@ -106,6 +107,14 @@ internal data class NetworkCandidate(
     val isWifi: Boolean,
     val isEthernet: Boolean,
     val hasNonLoopbackIpv4: Boolean
+)
+
+data class BridgeStreamResult(
+    val statusCode: Int,
+    val reasonPhrase: String,
+    val contentType: String,
+    val headers: Map<String, String>,
+    val inputStream: InputStream
 )
 
 internal interface BridgeProbeTransport {
@@ -281,6 +290,187 @@ object LocalChannelMultiplexer {
         val appCtx = context.applicationContext ?: context
         appContext = appCtx
         return stateMachine.openBridgeHttpConnection(appCtx, path, timeoutMs)
+    }
+
+    fun openBridgeStreamingPost(
+        context: Context,
+        path: String,
+        contentType: String,
+        connectProtocolVersion: String?,
+        body: ByteArray,
+        timeoutMs: Int = 60000
+    ): BridgeStreamResult? {
+        val appCtx = context.applicationContext ?: context
+        appContext = appCtx
+        val sock = stateMachine.openAvailableBridgeSocket(appCtx, readSavedLanHint(appCtx)) ?: return null
+        return try {
+            sock.soTimeout = timeoutMs
+            val req = StringBuilder(256)
+                .append("POST ").append(path).append(" HTTP/1.1\r\n")
+                .append("Host: 127.0.0.1:").append(PC_BRIDGE_PORT).append("\r\n")
+                .append("Content-Type: ").append(contentType).append("\r\n")
+                .append("Connect-Protocol-Version: ").append(connectProtocolVersion ?: "1").append("\r\n")
+                .append("Content-Length: ").append(body.size).append("\r\n")
+                .append("Connection: close\r\n\r\n")
+                .toString()
+                .toByteArray(Charsets.ISO_8859_1)
+            val out = sock.getOutputStream()
+            out.write(req)
+            if (body.isNotEmpty()) {
+                out.write(body)
+            }
+            out.flush()
+
+            val rawIn = BufferedInputStream(sock.getInputStream(), 16384)
+            val headerBytes = readHttpResponseHeaderBytes(rawIn) ?: run {
+                try { sock.close() } catch (_: Exception) {}
+                return null
+            }
+            val headerStr = String(headerBytes, Charsets.ISO_8859_1)
+            val lines = headerStr.split("\r\n")
+            val statusParts = lines.firstOrNull()?.split(" ", limit = 3) ?: run {
+                try { sock.close() } catch (_: Exception) {}
+                return null
+            }
+            val statusCode = statusParts.getOrNull(1)?.toIntOrNull() ?: 502
+            val reasonPhrase = statusParts.getOrNull(2)?.ifBlank { "OK" } ?: "OK"
+            val respHeaders = LinkedHashMap<String, String>()
+            var respContentType = "application/octet-stream"
+            var isChunked = false
+            for (i in 1 until lines.size) {
+                val line = lines[i]
+                val colon = line.indexOf(':')
+                if (colon <= 0) continue
+                val k = line.substring(0, colon).trim()
+                val v = line.substring(colon + 1).trim()
+                respHeaders[k] = v
+                if (k.equals("Content-Type", ignoreCase = true) && v.isNotBlank()) {
+                    respContentType = v.substringBefore(';').trim()
+                } else if (k.equals("Transfer-Encoding", ignoreCase = true) &&
+                    v.contains("chunked", ignoreCase = true)
+                ) {
+                    isChunked = true
+                }
+            }
+            val payloadStream: InputStream = if (isChunked) {
+                ChunkedBridgeInputStream(rawIn, sock)
+            } else {
+                SocketClosingInputStream(rawIn, sock)
+            }
+            BridgeStreamResult(
+                statusCode = statusCode,
+                reasonPhrase = reasonPhrase,
+                contentType = respContentType,
+                headers = respHeaders,
+                inputStream = payloadStream
+            )
+        } catch (_: Exception) {
+            try { sock.close() } catch (_: Exception) {}
+            null
+        }
+    }
+
+    private fun readHttpResponseHeaderBytes(input: InputStream): ByteArray? {
+        val out = ByteArrayOutputStream(512)
+        var matched = 0
+        val pat = byteArrayOf('\r'.code.toByte(), '\n'.code.toByte(), '\r'.code.toByte(), '\n'.code.toByte())
+        while (out.size() < 16384) {
+            val b = input.read()
+            if (b == -1) return null
+            out.write(b)
+            val bv = b.toByte()
+            if (bv == pat[matched]) {
+                matched++
+                if (matched == 4) return out.toByteArray()
+            } else {
+                matched = if (bv == pat[0]) 1 else 0
+            }
+        }
+        return null
+    }
+
+    private class SocketClosingInputStream(
+        private val delegate: InputStream,
+        private val sock: Socket
+    ) : InputStream() {
+        override fun read(): Int = delegate.read()
+        override fun read(b: ByteArray, off: Int, len: Int): Int = delegate.read(b, off, len)
+        override fun close() {
+            try { delegate.close() } catch (_: Exception) {}
+            try { sock.close() } catch (_: Exception) {}
+        }
+    }
+
+    private class ChunkedBridgeInputStream(
+        private val rawIn: InputStream,
+        private val sock: Socket
+    ) : InputStream() {
+        private var currentChunkRemaining = 0
+        private var eof = false
+
+        override fun read(): Int {
+            val one = ByteArray(1)
+            val n = read(one, 0, 1)
+            return if (n == 1) (one[0].toInt() and 0xFF) else -1
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            if (eof) return -1
+            if (len == 0) return 0
+            while (currentChunkRemaining == 0) {
+                val sizeLine = readCrLfLine() ?: run {
+                    eof = true
+                    return -1
+                }
+                val hex = sizeLine.substringBefore(';').trim()
+                if (hex.isEmpty()) continue
+                val parsed = hex.toIntOrNull(16) ?: run {
+                    eof = true
+                    return -1
+                }
+                if (parsed == 0) {
+                    eof = true
+                    return -1
+                }
+                currentChunkRemaining = parsed
+            }
+            val toRead = minOf(len, currentChunkRemaining)
+            val n = rawIn.read(b, off, toRead)
+            if (n <= 0) {
+                eof = true
+                return -1
+            }
+            currentChunkRemaining -= n
+            if (currentChunkRemaining == 0) {
+                // Consume trailing CRLF after chunk payload
+                val c1 = rawIn.read()
+                if (c1 == '\r'.code) {
+                    rawIn.read()
+                }
+            }
+            return n
+        }
+
+        private fun readCrLfLine(): String? {
+            val sb = StringBuilder(16)
+            while (sb.length < 256) {
+                val b = rawIn.read()
+                if (b == -1) return if (sb.isEmpty()) null else sb.toString()
+                if (b == '\n'.code) {
+                    if (sb.isNotEmpty() && sb[sb.length - 1] == '\r') {
+                        sb.deleteCharAt(sb.length - 1)
+                    }
+                    return sb.toString()
+                }
+                sb.append(b.toChar())
+            }
+            return sb.toString()
+        }
+
+        override fun close() {
+            try { rawIn.close() } catch (_: Exception) {}
+            try { sock.close() } catch (_: Exception) {}
+        }
     }
 
     fun findPhysicalWifiNetwork(context: Context): Network? {
