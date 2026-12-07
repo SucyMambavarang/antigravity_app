@@ -60,7 +60,7 @@ object AccountSessionGuard {
 
     fun buildAccountPortalUrl(index: Int): String {
         val safeIndex = index.coerceAtLeast(0)
-        return "https://$PORTAL_HOST/u/$safeIndex"
+        return "https://$PORTAL_HOST/u/$safeIndex/"
     }
 
     fun extractAccountIndex(url: String?): Int? {
@@ -104,8 +104,8 @@ object AccountSessionGuard {
         if (parsed.port != null && parsed.port != 80 && parsed.port != 443) return url
 
         if (isOAuthCallbackFragment(parsed.rawFragment)) {
-            val trailingMatch = ACCOUNT_ROOT_TRAILING_SLASH_REGEX.matchEntire(parsed.path)
-            val normalizedPath = if (trailingMatch != null) "/u/${trailingMatch.groupValues[1]}" else parsed.path
+            val exactMatch = ACCOUNT_ROOT_EXACT_REGEX.matchEntire(parsed.path)
+            val normalizedPath = if (exactMatch != null) "/u/${exactMatch.groupValues[1]}/" else parsed.path
             return if (normalizedPath != parsed.rawPath || hasAsciiTabOrNewline(url)) {
                 buildPortalResultUrl(normalizedPath, parsed.rawQuery, parsed.rawFragment)
             } else {
@@ -140,19 +140,19 @@ object AccountSessionGuard {
                     } else {
                         safeLocked
                     }
-                    newPath = "/u/$targetIdx"
+                    newPath = "/u/$targetIdx/"
                     if (hasAuthUserParam) {
                         stripAllAuthUser = true
                     }
                 } else if (queryAuthUser != null) {
-                    newPath = "/u/$queryAuthUser"
+                    newPath = "/u/$queryAuthUser/"
                     stripAllAuthUser = true
                 }
             }
             trailingMatch != null -> {
                 val pathIdx = trailingMatch.groupValues[1].toIntOrNull() ?: 0
                 val targetIdx = if (safeLocked > 0 && pathIdx == 0) safeLocked else pathIdx
-                newPath = "/u/$targetIdx"
+                newPath = "/u/$targetIdx/"
                 if (hasAuthUserParam && (targetIdx > 0 || queryAuthUser == targetIdx || safeLocked == 0)) {
                     stripAllAuthUser = true
                 }
@@ -160,7 +160,7 @@ object AccountSessionGuard {
             exactMatch != null -> {
                 val pathIdx = exactMatch.groupValues[1].toIntOrNull() ?: 0
                 val targetIdx = if (safeLocked > 0 && pathIdx == 0) safeLocked else pathIdx
-                newPath = "/u/$targetIdx"
+                newPath = "/u/$targetIdx/"
                 if (hasAuthUserParam && (targetIdx > 0 || queryAuthUser == targetIdx || safeLocked == 0)) {
                     stripAllAuthUser = true
                 }
@@ -363,7 +363,7 @@ object AccountSessionGuard {
                         if (queryAuthUser == 0) {
                             val remainingParams = params.filterNot { it.decodedKey == "authuser" }
                             val q = serializeQueryParams(remainingParams, preserveEmptyQuestionMark = false)
-                            buildPortalResultUrl("/u/0", q, parsed.rawFragment)
+                            buildPortalResultUrl("/u/0/", q, parsed.rawFragment)
                         } else {
                             norm
                         }
@@ -383,7 +383,7 @@ object AccountSessionGuard {
                         val sub = ACCOUNT_SUBPATH_REGEX.matchEntire(parsed.path)!!.groupValues[2]
                         "/u/$safeLocked/$sub"
                     }
-                    else -> "/u/$safeLocked"
+                    else -> "/u/$safeLocked/"
                 }
                 val cleanParams = params.filterNot { it.decodedKey == "authuser" }
                 val forcedQuery = serializeQueryParams(cleanParams, parsed.rawQuery != null && cleanParams.isEmpty() && params.isEmpty())
@@ -546,15 +546,15 @@ object AccountSessionGuard {
             if (isReservedPath(p)) return null;
             var prefix = '/u/' + targetIdxStr;
             if (p === '/' || p === '' || /^\/u\/0+\/?${'$'}/.test(p)) {
-                return prefix;
+                return prefix + '/';
             }
             var u0Sub = /^\/u\/0+\/(.+)${'$'}/.exec(p);
             if (u0Sub) {
                 return prefix + '/' + u0Sub[1];
             }
-            var rootTrailing = /^\/u\/(\d+)\/${'$'}/.exec(p);
-            if (rootTrailing) {
-                return '/u/' + rootTrailing[1];
+            var rootExact = /^\/u\/(\d+)${'$'}/.exec(p);
+            if (rootExact) {
+                return '/u/' + rootExact[1] + '/';
             }
             if (!/^\/u\/\d+(?:\/|${'$'})/.test(p)) {
                 return prefix + (p.charAt(0) === '/' ? p : '/' + p);
@@ -997,7 +997,7 @@ object AccountSessionGuard {
             return returnTo
         }
         if (cleaned.isEmpty()) {
-            return "/u/$safeLocked"
+            return "/u/$safeLocked/"
         }
         if (!cleaned.startsWith("/") && !cleaned.startsWith("\\")) {
             return returnTo
@@ -1026,16 +1026,16 @@ object AccountSessionGuard {
         val exactMatch = ACCOUNT_ROOT_EXACT_REGEX.matchEntire(canon)
         val subpathMatch = ACCOUNT_SUBPATH_REGEX.matchEntire(canon)
         val normalizedPath = when {
-            canon == "/" -> "/u/$safeLocked"
+            canon == "/" -> "/u/$safeLocked/"
             trailingMatch != null -> {
                 val pathIdx = trailingMatch.groupValues[1].toIntOrNull() ?: 0
                 val targetIdx = if (safeLocked > 0 && pathIdx == 0) safeLocked else pathIdx
-                "/u/$targetIdx"
+                "/u/$targetIdx/"
             }
             exactMatch != null -> {
                 val pathIdx = exactMatch.groupValues[1].toIntOrNull() ?: 0
                 val targetIdx = if (safeLocked > 0 && pathIdx == 0) safeLocked else pathIdx
-                "/u/$targetIdx"
+                "/u/$targetIdx/"
             }
             subpathMatch != null -> {
                 val pathIdx = subpathMatch.groupValues[1].toIntOrNull() ?: 0

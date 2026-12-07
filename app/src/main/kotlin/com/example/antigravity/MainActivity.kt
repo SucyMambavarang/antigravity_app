@@ -1469,8 +1469,7 @@ class MainActivity : ComponentActivity() {
                         pendingAccountSwitch = false
                     )
                     if (decision is NavDecision.REDIRECT &&
-                        decision.targetUrl != urlStr &&
-                        !AccountSessionGuard.isTrailingSlashSelfRedirect(urlStr, decision.targetUrl)
+                        decision.targetUrl != urlStr
                     ) {
                         view?.loadUrl(decision.targetUrl)
                     }
@@ -1577,9 +1576,6 @@ class MainActivity : ComponentActivity() {
                 val scheme = uri.scheme?.lowercase() ?: return false
                 if (scheme == "http" || scheme == "https") {
                     val urlStr = uri.toString()
-                    if (AccountSessionGuard.isTrailingSlashSelfRedirect(urlStr, view?.url)) {
-                        return true
-                    }
                     val lockedIdx = getLockedAccountIndex() ?: 0
                     val isRedirect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) request.isRedirect else false
                     return when (
@@ -1610,9 +1606,6 @@ class MainActivity : ComponentActivity() {
                             false
                         }
                         is NavDecision.REDIRECT -> {
-                            if (AccountSessionGuard.isTrailingSlashSelfRedirect(urlStr, decision.targetUrl)) {
-                                return true
-                            }
                             val targetUri = try {
                                 Uri.parse(decision.targetUrl)
                             } catch (_: Exception) {

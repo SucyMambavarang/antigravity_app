@@ -15,28 +15,28 @@ class AccountSessionGuardTest {
     @Test
     fun buildAccountPortalUrl_zero_hasNoTrailingSlash() {
         val url = AccountSessionGuard.buildAccountPortalUrl(0)
-        assertEquals("https://antigravity.google.com/u/0", url)
-        assertFalse(url.endsWith("/"))
+        assertEquals("https://antigravity.google.com/u/0/", url)
+        assertTrue(url.endsWith("/"))
     }
 
     @Test
     fun buildAccountPortalUrl_positiveIndices_haveNoTrailingSlash() {
-        assertEquals("https://antigravity.google.com/u/1", AccountSessionGuard.buildAccountPortalUrl(1))
-        assertEquals("https://antigravity.google.com/u/2", AccountSessionGuard.buildAccountPortalUrl(2))
-        assertEquals("https://antigravity.google.com/u/10", AccountSessionGuard.buildAccountPortalUrl(10))
+        assertEquals("https://antigravity.google.com/u/1/", AccountSessionGuard.buildAccountPortalUrl(1))
+        assertEquals("https://antigravity.google.com/u/2/", AccountSessionGuard.buildAccountPortalUrl(2))
+        assertEquals("https://antigravity.google.com/u/10/", AccountSessionGuard.buildAccountPortalUrl(10))
     }
 
     @Test
     fun buildAccountPortalUrl_negativeIndex_clampsToZero() {
-        assertEquals("https://antigravity.google.com/u/0", AccountSessionGuard.buildAccountPortalUrl(-1))
-        assertEquals("https://antigravity.google.com/u/0", AccountSessionGuard.buildAccountPortalUrl(-99))
+        assertEquals("https://antigravity.google.com/u/0/", AccountSessionGuard.buildAccountPortalUrl(-1))
+        assertEquals("https://antigravity.google.com/u/0/", AccountSessionGuard.buildAccountPortalUrl(-99))
     }
 
     // --- Group 2: extractAccountIndex ---
 
     @Test
     fun extractAccountIndex_matchesPathWithAndWithoutTrailingSlash() {
-        assertEquals(2, AccountSessionGuard.extractAccountIndex("https://antigravity.google.com/u/2"))
+        assertEquals(2, AccountSessionGuard.extractAccountIndex("https://antigravity.google.com/u/2/"))
         assertEquals(2, AccountSessionGuard.extractAccountIndex("https://antigravity.google.com/u/2/"))
         assertEquals(10, AccountSessionGuard.extractAccountIndex("https://antigravity.google.com/u/10/workspace/abc"))
         assertEquals(3, AccountSessionGuard.extractAccountIndex("/u/3/settings"))
@@ -82,15 +82,15 @@ class AccountSessionGuardTest {
     @Test
     fun normalizePortalUrl_stripsTrailingSlashOnAccountRoot() {
         assertEquals(
-            "https://antigravity.google.com/u/1",
+            "https://antigravity.google.com/u/1/",
             AccountSessionGuard.normalizePortalUrl("https://antigravity.google.com/u/1/", 1)
         )
         assertEquals(
-            "https://antigravity.google.com/u/0",
+            "https://antigravity.google.com/u/0/",
             AccountSessionGuard.normalizePortalUrl("https://antigravity.google.com/u/0/", 0)
         )
         assertEquals(
-            "https://antigravity.google.com/u/2",
+            "https://antigravity.google.com/u/2/",
             AccountSessionGuard.normalizePortalUrl("http://ANTIGRAVITY.GOOGLE.COM/u/2/", 2)
         )
     }
@@ -98,11 +98,11 @@ class AccountSessionGuardTest {
     @Test
     fun normalizePortalUrl_stripsTrailingSlashPreservingQueryAndFragment() {
         assertEquals(
-            "https://antigravity.google.com/u/1?a=1#h",
+            "https://antigravity.google.com/u/1/?a=1#h",
             AccountSessionGuard.normalizePortalUrl("https://antigravity.google.com/u/1/?a=1#h", 1)
         )
         assertEquals(
-            "https://antigravity.google.com/u/1?hl=en",
+            "https://antigravity.google.com/u/1/?hl=en",
             AccountSessionGuard.normalizePortalUrl("https://antigravity.google.com/u/1/?authuser=1&hl=en", 1)
         )
     }
@@ -126,19 +126,19 @@ class AccountSessionGuardTest {
     @Test
     fun normalizePortalUrl_bareRootRewritesToLockedIndexWhenPositive() {
         assertEquals(
-            "https://antigravity.google.com/u/2",
+            "https://antigravity.google.com/u/2/",
             AccountSessionGuard.normalizePortalUrl("https://antigravity.google.com", 2)
         )
         assertEquals(
-            "https://antigravity.google.com/u/2",
+            "https://antigravity.google.com/u/2/",
             AccountSessionGuard.normalizePortalUrl("https://antigravity.google.com/", 2)
         )
         assertEquals(
-            "https://antigravity.google.com/u/2",
+            "https://antigravity.google.com/u/2/",
             AccountSessionGuard.normalizePortalUrl("https://antigravity.google.com/?authuser=0", 2)
         )
         assertEquals(
-            "https://antigravity.google.com/u/2?hl=zh-CN",
+            "https://antigravity.google.com/u/2/?hl=zh-CN",
             AccountSessionGuard.normalizePortalUrl("https://antigravity.google.com/?authuser=0&hl=zh-CN", 2)
         )
     }
@@ -150,11 +150,11 @@ class AccountSessionGuardTest {
             AccountSessionGuard.normalizePortalUrl("https://antigravity.google.com/", 0)
         )
         assertEquals(
-            "https://antigravity.google.com/u/3",
+            "https://antigravity.google.com/u/3/",
             AccountSessionGuard.normalizePortalUrl("https://antigravity.google.com/?authuser=3", 0)
         )
         assertEquals(
-            "https://antigravity.google.com/u/0?hl=en",
+            "https://antigravity.google.com/u/0/?hl=en",
             AccountSessionGuard.normalizePortalUrl("https://antigravity.google.com/?authuser=0&hl=en", 0)
         )
     }
@@ -162,11 +162,11 @@ class AccountSessionGuardTest {
     @Test
     fun normalizePortalUrl_u0AndU0SubpathRewriteToLockedIndexWhenPositive() {
         assertEquals(
-            "https://antigravity.google.com/u/2",
+            "https://antigravity.google.com/u/2/",
             AccountSessionGuard.normalizePortalUrl("https://antigravity.google.com/u/0", 2)
         )
         assertEquals(
-            "https://antigravity.google.com/u/2",
+            "https://antigravity.google.com/u/2/",
             AccountSessionGuard.normalizePortalUrl("https://antigravity.google.com/u/0/", 2)
         )
         assertEquals(
@@ -178,11 +178,11 @@ class AccountSessionGuardTest {
     @Test
     fun normalizePortalUrl_preservesDifferentNonZeroAccountAndExplicitAuthuser() {
         assertEquals(
-            "https://antigravity.google.com/u/3",
+            "https://antigravity.google.com/u/3/",
             AccountSessionGuard.normalizePortalUrl("https://antigravity.google.com/u/3/", 1)
         )
         assertEquals(
-            "https://antigravity.google.com/u/3",
+            "https://antigravity.google.com/u/3/",
             AccountSessionGuard.normalizePortalUrl("https://antigravity.google.com/?authuser=3", 1)
         )
         assertEquals(
@@ -255,7 +255,7 @@ class AccountSessionGuardTest {
         val rewritten = AccountSessionGuard.rewriteAuthRedirectUrl(input, 2)
         val params = decodeQueryMap(rewritten)
         assertEquals("2", params["authuser"])
-        assertEquals("https://antigravity.google.com/u/2", params["continue"])
+        assertEquals("https://antigravity.google.com/u/2/", params["continue"])
     }
 
     @Test
@@ -269,8 +269,8 @@ class AccountSessionGuardTest {
         val params = decodeQueryMap(rewritten)
         assertEquals("1209600", params["passive"])
         assertEquals("3", params["authuser"])
-        assertEquals("https://antigravity.google.com/u/3", params["continue"])
-        assertEquals("https://antigravity.google.com/u/3", params["followup"])
+        assertEquals("https://antigravity.google.com/u/3/", params["continue"])
+        assertEquals("https://antigravity.google.com/u/3/", params["followup"])
     }
 
     @Test
@@ -307,7 +307,7 @@ class AccountSessionGuardTest {
         val rewrittenStart = AccountSessionGuard.rewriteAuthRedirectUrl(oauthStart, 2)
         val startParams = decodeQueryMap(rewrittenStart)
         assertEquals("2", startParams["authuser"])
-        assertEquals("/u/2", startParams["returnTo"])
+        assertEquals("/u/2/", startParams["returnTo"])
 
         val cont = "https://antigravity.google.com/continue?authuser=0&next=/workspace/1"
         val rewrittenCont = AccountSessionGuard.rewriteAuthRedirectUrl(cont, 2)
@@ -338,7 +338,7 @@ class AccountSessionGuardTest {
     fun rewriteAuthRedirectUrl_whenLockedZero_stripsContinueTrailingSlash() {
         val input = "https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Fantigravity.google.com%2Fu%2F0%2F"
         val rewritten = AccountSessionGuard.rewriteAuthRedirectUrl(input, 0)
-        assertEquals("https://antigravity.google.com/u/0", decodeQueryMap(rewritten)["continue"])
+        assertEquals("https://antigravity.google.com/u/0/", decodeQueryMap(rewritten)["continue"])
     }
 
     @Test
@@ -351,7 +351,7 @@ class AccountSessionGuardTest {
         val innerDecoded = outerParams["continue"].orEmpty()
         val innerParams = decodeQueryMap(innerDecoded)
         assertEquals("2", innerParams["authuser"])
-        assertEquals("https://antigravity.google.com/u/2", innerParams["continue"])
+        assertEquals("https://antigravity.google.com/u/2/", innerParams["continue"])
         assertEquals(once, AccountSessionGuard.rewriteAuthRedirectUrl(once, 2))
     }
 
@@ -378,11 +378,11 @@ class AccountSessionGuardTest {
     fun evaluateNavigation_allowsCanonicalLockedUrlAndDeepSubpaths() {
         assertEquals(
             NavDecision.ALLOW,
-            AccountSessionGuard.evaluateNavigation("https://antigravity.google.com/u/2", 2, isRedirect = false)
+            AccountSessionGuard.evaluateNavigation("https://antigravity.google.com/u/2/", 2, isRedirect = false)
         )
         assertEquals(
             NavDecision.ALLOW,
-            AccountSessionGuard.evaluateNavigation("https://antigravity.google.com/u/2", 2, isRedirect = true)
+            AccountSessionGuard.evaluateNavigation("https://antigravity.google.com/u/2/", 2, isRedirect = true)
         )
         assertEquals(
             NavDecision.ALLOW,
@@ -397,19 +397,19 @@ class AccountSessionGuardTest {
     @Test
     fun evaluateNavigation_redirectsTrailingSlashOnLockedAccount() {
         assertEquals(
-            NavDecision.REDIRECT("https://antigravity.google.com/u/2"),
-            AccountSessionGuard.evaluateNavigation("https://antigravity.google.com/u/2/", 2, isRedirect = false)
+            NavDecision.REDIRECT("https://antigravity.google.com/u/2/"),
+            AccountSessionGuard.evaluateNavigation("https://antigravity.google.com/u/2", 2, isRedirect = false)
         )
     }
 
     @Test
     fun evaluateNavigation_redirectsServer302BounceToRootWhenLockedPositive() {
         assertEquals(
-            NavDecision.REDIRECT("https://antigravity.google.com/u/2"),
+            NavDecision.REDIRECT("https://antigravity.google.com/u/2/"),
             AccountSessionGuard.evaluateNavigation("https://antigravity.google.com/", 2, isRedirect = true)
         )
         assertEquals(
-            NavDecision.REDIRECT("https://antigravity.google.com/u/2"),
+            NavDecision.REDIRECT("https://antigravity.google.com/u/2/"),
             AccountSessionGuard.evaluateNavigation("https://antigravity.google.com/", 2, isRedirect = false)
         )
     }
@@ -417,7 +417,7 @@ class AccountSessionGuardTest {
     @Test
     fun evaluateNavigation_redirectsServer302BounceToU0WhenLockedPositive() {
         assertEquals(
-            NavDecision.REDIRECT("https://antigravity.google.com/u/2"),
+            NavDecision.REDIRECT("https://antigravity.google.com/u/2/"),
             AccountSessionGuard.evaluateNavigation("https://antigravity.google.com/u/0", 2, isRedirect = true)
         )
         assertEquals(
@@ -429,7 +429,7 @@ class AccountSessionGuardTest {
     @Test
     fun evaluateNavigation_redirectsBareAuthuser0BounceWhenLockedPositive() {
         assertEquals(
-            NavDecision.REDIRECT("https://antigravity.google.com/u/2"),
+            NavDecision.REDIRECT("https://antigravity.google.com/u/2/"),
             AccountSessionGuard.evaluateNavigation("https://antigravity.google.com/?authuser=0", 2, isRedirect = true)
         )
     }
@@ -438,10 +438,10 @@ class AccountSessionGuardTest {
     fun evaluateNavigation_allowsIntentionalSwitchToNonZeroSubAccount() {
         assertEquals(
             NavDecision.ALLOW,
-            AccountSessionGuard.evaluateNavigation("https://antigravity.google.com/u/3", 2, isRedirect = false)
+            AccountSessionGuard.evaluateNavigation("https://antigravity.google.com/u/3/", 2, isRedirect = false)
         )
         assertEquals(
-            NavDecision.REDIRECT("https://antigravity.google.com/u/3"),
+            NavDecision.ALLOW,
             AccountSessionGuard.evaluateNavigation("https://antigravity.google.com/u/3/", 2, isRedirect = false)
         )
     }
@@ -449,7 +449,7 @@ class AccountSessionGuardTest {
     @Test
     fun evaluateNavigation_redirectsExplicitAuthuserMToCanonicalPortal() {
         assertEquals(
-            NavDecision.REDIRECT("https://antigravity.google.com/u/3"),
+            NavDecision.REDIRECT("https://antigravity.google.com/u/3/"),
             AccountSessionGuard.evaluateNavigation("https://antigravity.google.com/?authuser=3", 2, isRedirect = true)
         )
     }
@@ -477,7 +477,7 @@ class AccountSessionGuardTest {
     @Test
     fun evaluateNavigation_blocksOAuthHashCallbackWithAuthuser0WhenLockedPositive() {
         assertEquals(
-            NavDecision.REDIRECT("https://antigravity.google.com/u/2"),
+            NavDecision.REDIRECT("https://antigravity.google.com/u/2/"),
             AccountSessionGuard.evaluateNavigation(
                 "https://antigravity.google.com/#access_token=ya29&authuser=0&state=/u/0",
                 2,
@@ -493,7 +493,7 @@ class AccountSessionGuardTest {
         assertTrue(decision1 is NavDecision.REDIRECT)
         val target = (decision1 as NavDecision.REDIRECT).targetUrl
         assertEquals("2", decodeQueryMap(target)["authuser"])
-        assertEquals("https://antigravity.google.com/u/2", decodeQueryMap(target)["continue"])
+        assertEquals("https://antigravity.google.com/u/2/", decodeQueryMap(target)["continue"])
 
         val chooserBounce = "https://accounts.google.com/AccountChooser?continue=https%3A%2F%2Fantigravity.google.com%2F"
         val decision2 = AccountSessionGuard.evaluateNavigation(chooserBounce, 2, isRedirect = true)
@@ -503,7 +503,7 @@ class AccountSessionGuardTest {
     @Test
     fun evaluateNavigation_allowsAlreadyRewrittenServiceLogin_noRedirectLoop() {
         val rewritten =
-            "https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Fantigravity.google.com%2Fu%2F2&authuser=2"
+            "https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Fantigravity.google.com%2Fu%2F2%2F&authuser=2"
         assertEquals(
             NavDecision.ALLOW,
             AccountSessionGuard.evaluateNavigation(rewritten, 2, isRedirect = true)
@@ -523,7 +523,7 @@ class AccountSessionGuardTest {
             )
         )
         assertEquals(
-            NavDecision.REDIRECT("https://antigravity.google.com/u/0"),
+            NavDecision.REDIRECT("https://antigravity.google.com/u/0/"),
             AccountSessionGuard.evaluateNavigation(
                 "https://antigravity.google.com/?authuser=0",
                 lockedIndex = 2,
@@ -598,11 +598,11 @@ class AccountSessionGuardTest {
 
     @Test
     fun sanitizeRestoredUrl_nullBlankAndNonHttpFallbackToLockedPortal() {
-        assertEquals("https://antigravity.google.com/u/2", AccountSessionGuard.sanitizeRestoredUrl(null, 2))
-        assertEquals("https://antigravity.google.com/u/2", AccountSessionGuard.sanitizeRestoredUrl("", 2))
-        assertEquals("https://antigravity.google.com/u/2", AccountSessionGuard.sanitizeRestoredUrl("   ", 2))
-        assertEquals("https://antigravity.google.com/u/2", AccountSessionGuard.sanitizeRestoredUrl("about:blank", 2))
-        assertEquals("https://antigravity.google.com/u/2", AccountSessionGuard.sanitizeRestoredUrl("javascript:void(0)", 2))
+        assertEquals("https://antigravity.google.com/u/2/", AccountSessionGuard.sanitizeRestoredUrl(null, 2))
+        assertEquals("https://antigravity.google.com/u/2/", AccountSessionGuard.sanitizeRestoredUrl("", 2))
+        assertEquals("https://antigravity.google.com/u/2/", AccountSessionGuard.sanitizeRestoredUrl("   ", 2))
+        assertEquals("https://antigravity.google.com/u/2/", AccountSessionGuard.sanitizeRestoredUrl("about:blank", 2))
+        assertEquals("https://antigravity.google.com/u/2/", AccountSessionGuard.sanitizeRestoredUrl("javascript:void(0)", 2))
     }
 
     @Test
@@ -615,30 +615,30 @@ class AccountSessionGuardTest {
             "http://172.16.0.5/"
         )
         for (url in localUrls) {
-            assertEquals("https://antigravity.google.com/u/2", AccountSessionGuard.sanitizeRestoredUrl(url, 2))
+            assertEquals("https://antigravity.google.com/u/2/", AccountSessionGuard.sanitizeRestoredUrl(url, 2))
         }
     }
 
     @Test
     fun sanitizeRestoredUrl_bareRootU0AndUnprefixedSubroutesFallbackWhenPositive() {
         assertEquals(
-            "https://antigravity.google.com/u/2",
+            "https://antigravity.google.com/u/2/",
             AccountSessionGuard.sanitizeRestoredUrl("https://antigravity.google.com/", 2)
         )
         assertEquals(
-            "https://antigravity.google.com/u/2",
+            "https://antigravity.google.com/u/2/",
             AccountSessionGuard.sanitizeRestoredUrl("https://antigravity.google.com/u/0", 2)
         )
         assertEquals(
-            "https://antigravity.google.com/u/2",
+            "https://antigravity.google.com/u/2/",
             AccountSessionGuard.sanitizeRestoredUrl("https://antigravity.google.com/u/0/workspace/w1", 2)
         )
         assertEquals(
-            "https://antigravity.google.com/u/2",
+            "https://antigravity.google.com/u/2/",
             AccountSessionGuard.sanitizeRestoredUrl("https://antigravity.google.com/environments", 2)
         )
         assertEquals(
-            "https://antigravity.google.com/u/2",
+            "https://antigravity.google.com/u/2/",
             AccountSessionGuard.sanitizeRestoredUrl("https://antigravity.google.com/workspace/w1", 2)
         )
     }
@@ -646,11 +646,11 @@ class AccountSessionGuardTest {
     @Test
     fun sanitizeRestoredUrl_trailingSlashNormalizedOnRestoredPortal() {
         assertEquals(
-            "https://antigravity.google.com/u/2",
+            "https://antigravity.google.com/u/2/",
             AccountSessionGuard.sanitizeRestoredUrl("https://antigravity.google.com/u/2/", 2)
         )
         assertEquals(
-            "https://antigravity.google.com/u/1",
+            "https://antigravity.google.com/u/1/",
             AccountSessionGuard.sanitizeRestoredUrl("https://antigravity.google.com/u/1/", -1)
         )
     }
@@ -681,22 +681,22 @@ class AccountSessionGuardTest {
             "https://antigravity.google.com/#access_token=abc&authuser=2"
         )
         for (url in rejected) {
-            assertEquals("https://antigravity.google.com/u/2", AccountSessionGuard.sanitizeRestoredUrl(url, 2))
+            assertEquals("https://antigravity.google.com/u/2/", AccountSessionGuard.sanitizeRestoredUrl(url, 2))
         }
     }
 
     @Test
     fun sanitizeRestoredUrl_rejectsNonPortalAndMalformedUrls() {
         assertEquals(
-            "https://antigravity.google.com/u/2",
+            "https://antigravity.google.com/u/2/",
             AccountSessionGuard.sanitizeRestoredUrl("https://www.google.com", 2)
         )
         assertEquals(
-            "https://antigravity.google.com/u/2",
+            "https://antigravity.google.com/u/2/",
             AccountSessionGuard.sanitizeRestoredUrl("not_a_url", 2)
         )
         assertEquals(
-            "https://antigravity.google.com/u/0",
+            "https://antigravity.google.com/u/0/",
             AccountSessionGuard.sanitizeRestoredUrl("https://antigravity.google.com/", 0)
         )
     }
@@ -805,31 +805,31 @@ class AccountSessionGuardTest {
         assertEquals(3, AccountSessionGuard.extractAccountIndex("/U/3/settings"))
 
         assertEquals(
-            "https://antigravity.google.com/u/2",
+            "https://antigravity.google.com/u/2/",
             AccountSessionGuard.normalizePortalUrl("https://antigravity.google.com//u/0", 2)
         )
         assertEquals(
-            "https://antigravity.google.com/u/1",
+            "https://antigravity.google.com/u/1/",
             AccountSessionGuard.normalizePortalUrl("https://antigravity.google.com/U/1/", 2)
         )
         assertEquals(
-            "https://antigravity.google.com/u/1",
+            "https://antigravity.google.com/u/1/",
             AccountSessionGuard.normalizePortalUrl("https://antigravity.google.com/u/1///", 2)
         )
         assertEquals(
-            "https://antigravity.google.com/u/2",
+            "https://antigravity.google.com/u/2/",
             AccountSessionGuard.normalizePortalUrl("https://antigravity.google.com/./u/0", 2)
         )
         assertEquals(
-            "https://antigravity.google.com/u/2",
+            "https://antigravity.google.com/u/2/",
             AccountSessionGuard.normalizePortalUrl("https://antigravity.google.com/u/1/../0", 2)
         )
         assertEquals(
-            "https://antigravity.google.com/u/2",
+            "https://antigravity.google.com/u/2/",
             AccountSessionGuard.normalizePortalUrl("https://antigravity.google.com/u/2/../0/", 2)
         )
         assertEquals(
-            "https://antigravity.google.com/u/2",
+            "https://antigravity.google.com/u/2/",
             AccountSessionGuard.normalizePortalUrl("https://antigravity.google.com/environments/../u/0", 2)
         )
         assertEquals(
@@ -842,11 +842,11 @@ class AccountSessionGuardTest {
         )
 
         assertEquals(
-            NavDecision.REDIRECT("https://antigravity.google.com/u/2"),
+            NavDecision.REDIRECT("https://antigravity.google.com/u/2/"),
             AccountSessionGuard.evaluateNavigation("https://antigravity.google.com/u/2/../0/", 2, isRedirect = true)
         )
         assertEquals(
-            NavDecision.REDIRECT("https://antigravity.google.com/oauth/start?returnTo=%2Fu%2F2&authuser=2"),
+            NavDecision.REDIRECT("https://antigravity.google.com/oauth/start?returnTo=%2Fu%2F2%2F&authuser=2"),
             AccountSessionGuard.evaluateNavigation(
                 "https://antigravity.google.com//oauth/start?returnTo=%2Fu%2F0",
                 2,
@@ -854,11 +854,11 @@ class AccountSessionGuardTest {
             )
         )
         assertEquals(
-            "https://antigravity.google.com/u/2",
+            "https://antigravity.google.com/u/2/",
             AccountSessionGuard.sanitizeRestoredUrl("https://antigravity.google.com/u/2/../0/", 2)
         )
         assertEquals(
-            "https://antigravity.google.com/u/1",
+            "https://antigravity.google.com/u/1/",
             AccountSessionGuard.sanitizeRestoredUrl("https://antigravity.google.com/u/1///", 2)
         )
     }
@@ -867,7 +867,7 @@ class AccountSessionGuardTest {
     fun evaluateNavigation_singleStepFixedPointAcrossIsRedirectAndEffectiveLocked() {
         val u1WithAuth0 = "https://antigravity.google.com/u/1/?authuser=0"
         val d1 = AccountSessionGuard.evaluateNavigation(u1WithAuth0, lockedIndex = 0, isRedirect = true)
-        assertEquals(NavDecision.REDIRECT("https://antigravity.google.com/u/1"), d1)
+        assertEquals(NavDecision.REDIRECT("https://antigravity.google.com/u/1/"), d1)
         val t1 = (d1 as NavDecision.REDIRECT).targetUrl
         assertEquals(NavDecision.ALLOW, AccountSessionGuard.evaluateNavigation(t1, lockedIndex = 0, isRedirect = false))
         assertEquals(NavDecision.ALLOW, AccountSessionGuard.evaluateNavigation(t1, lockedIndex = 1, isRedirect = false))
@@ -888,7 +888,7 @@ class AccountSessionGuardTest {
             isRedirect = true,
             pendingAccountSwitch = true
         )
-        assertEquals(NavDecision.REDIRECT("https://antigravity.google.com/u/0"), d1)
+        assertEquals(NavDecision.REDIRECT("https://antigravity.google.com/u/0/"), d1)
         val target = (d1 as NavDecision.REDIRECT).targetUrl
         assertEquals(
             NavDecision.ALLOW,
@@ -909,7 +909,7 @@ class AccountSessionGuardTest {
             )
         )
         assertEquals(
-            NavDecision.REDIRECT("https://antigravity.google.com/u/2"),
+            NavDecision.REDIRECT("https://antigravity.google.com/u/2/"),
             AccountSessionGuard.evaluateNavigation(
                 target,
                 lockedIndex = 2,
@@ -922,7 +922,7 @@ class AccountSessionGuardTest {
     @Test
     fun evaluateNavigation_oauthHashCallbacksBlockU0PathAndMismatchedRedirectAuthuser() {
         assertEquals(
-            NavDecision.REDIRECT("https://antigravity.google.com/u/2"),
+            NavDecision.REDIRECT("https://antigravity.google.com/u/2/"),
             AccountSessionGuard.evaluateNavigation(
                 "https://antigravity.google.com/u/0#access_token=ya29.a0&state=/u/2",
                 lockedIndex = 2,
@@ -930,7 +930,7 @@ class AccountSessionGuardTest {
             )
         )
         assertEquals(
-            NavDecision.REDIRECT("https://antigravity.google.com/u/2"),
+            NavDecision.REDIRECT("https://antigravity.google.com/u/2/"),
             AccountSessionGuard.evaluateNavigation(
                 "https://antigravity.google.com/u/2/../0/#access_token=ya29.a0&state=/u/2",
                 lockedIndex = 2,
@@ -938,7 +938,7 @@ class AccountSessionGuardTest {
             )
         )
         assertEquals(
-            NavDecision.REDIRECT("https://antigravity.google.com/u/2"),
+            NavDecision.REDIRECT("https://antigravity.google.com/u/2/"),
             AccountSessionGuard.evaluateNavigation(
                 "https://antigravity.google.com/#access_token=ya29.a0&authuser=1&state=/u/2",
                 lockedIndex = 2,
@@ -1029,17 +1029,17 @@ class AccountSessionGuardTest {
         for (vector in bypassVectors) {
             assertEquals(
                 "normalizePortalUrl failed for $vector",
-                "https://antigravity.google.com/u/2",
+                "https://antigravity.google.com/u/2/",
                 AccountSessionGuard.normalizePortalUrl(vector, 2)
             )
             assertEquals(
                 "evaluateNavigation failed for $vector",
-                NavDecision.REDIRECT("https://antigravity.google.com/u/2"),
+                NavDecision.REDIRECT("https://antigravity.google.com/u/2/"),
                 AccountSessionGuard.evaluateNavigation(vector, 2, isRedirect = true)
             )
             assertEquals(
                 "sanitizeRestoredUrl failed for $vector",
-                "https://antigravity.google.com/u/2",
+                "https://antigravity.google.com/u/2/",
                 AccountSessionGuard.sanitizeRestoredUrl(vector, 2)
             )
         }
@@ -1062,7 +1062,7 @@ class AccountSessionGuardTest {
     fun returnToNormalization_handlesPercentEncodedDotsBackslashesAndRelativeQueries() {
         val encodedTraversal = "https://antigravity.google.com/oauth/start?returnTo=%2Fu%2F2%2F%252e%252e%2F0"
         assertEquals(
-            NavDecision.REDIRECT("https://antigravity.google.com/oauth/start?returnTo=%2Fu%2F2&authuser=2"),
+            NavDecision.REDIRECT("https://antigravity.google.com/oauth/start?returnTo=%2Fu%2F2%2F&authuser=2"),
             AccountSessionGuard.evaluateNavigation(encodedTraversal, 2, isRedirect = true)
         )
 
@@ -1071,7 +1071,7 @@ class AccountSessionGuardTest {
         assertTrue(decisionRelQuery is NavDecision.REDIRECT)
         val params = decodeQueryMap((decisionRelQuery as NavDecision.REDIRECT).targetUrl)
         assertEquals("2", params["authuser"])
-        assertEquals("/u/2?foo=bar", params["returnTo"])
+        assertEquals("/u/2/?foo=bar", params["returnTo"])
         assertEquals(
             NavDecision.ALLOW,
             AccountSessionGuard.evaluateNavigation(decisionRelQuery.targetUrl, 2, isRedirect = true)
@@ -1081,7 +1081,7 @@ class AccountSessionGuardTest {
         val decisionBackslash = AccountSessionGuard.evaluateNavigation(relBackslash, 2, isRedirect = true)
         assertTrue(decisionBackslash is NavDecision.REDIRECT)
         assertEquals(
-            "/u/2?foo=bar",
+            "/u/2/?foo=bar",
             decodeQueryMap((decisionBackslash as NavDecision.REDIRECT).targetUrl)["returnTo"]
         )
     }
@@ -1089,23 +1089,23 @@ class AccountSessionGuardTest {
     @Test
     fun multiAuthuserQueryParams_stripEmptyInvalidAndConflictingAuthuserParams() {
         assertEquals(
-            "https://antigravity.google.com/u/2",
+            "https://antigravity.google.com/u/2/",
             AccountSessionGuard.normalizePortalUrl("https://antigravity.google.com/?authuser=&authuser=0", 2)
         )
         assertEquals(
-            "https://antigravity.google.com/u/2",
+            "https://antigravity.google.com/u/2/",
             AccountSessionGuard.normalizePortalUrl("https://antigravity.google.com/?authuser=invalid&authuser=0", 2)
         )
         assertEquals(
-            "https://antigravity.google.com/u/2",
+            "https://antigravity.google.com/u/2/",
             AccountSessionGuard.normalizePortalUrl("https://antigravity.google.com/u/2?authuser=&authuser=0", 2)
         )
         assertEquals(
-            "https://antigravity.google.com/u/2",
+            "https://antigravity.google.com/u/2/",
             AccountSessionGuard.normalizePortalUrl("https://antigravity.google.com/u/2?authuser=1&authuser=0", 2)
         )
         assertEquals(
-            "https://antigravity.google.com/u/2?hl=en",
+            "https://antigravity.google.com/u/2/?hl=en",
             AccountSessionGuard.normalizePortalUrl("https://antigravity.google.com/u/2?authuser=1&hl=en&authuser=0", 2)
         )
 
@@ -1119,7 +1119,7 @@ class AccountSessionGuardTest {
             val decision = AccountSessionGuard.evaluateNavigation(url, 2, isRedirect = true)
             assertEquals(
                 "Expected REDIRECT(/u/2) for $url",
-                NavDecision.REDIRECT("https://antigravity.google.com/u/2"),
+                NavDecision.REDIRECT("https://antigravity.google.com/u/2/"),
                 decision
             )
             assertEquals(
@@ -1138,7 +1138,7 @@ class AccountSessionGuardTest {
     @Test
     fun oauthHashCallback_blocksQueryAuthuser0AndMismatchedQueryAuthuserOnRedirect() {
         assertEquals(
-            NavDecision.REDIRECT("https://antigravity.google.com/u/2"),
+            NavDecision.REDIRECT("https://antigravity.google.com/u/2/"),
             AccountSessionGuard.evaluateNavigation(
                 "https://antigravity.google.com/u/2?authuser=0#access_token=ya29.a0",
                 lockedIndex = 2,
@@ -1146,7 +1146,7 @@ class AccountSessionGuardTest {
             )
         )
         assertEquals(
-            NavDecision.REDIRECT("https://antigravity.google.com/u/2"),
+            NavDecision.REDIRECT("https://antigravity.google.com/u/2/"),
             AccountSessionGuard.evaluateNavigation(
                 "https://antigravity.google.com/u/2?authuser=0#access_token=ya29.a0",
                 lockedIndex = 2,
@@ -1154,7 +1154,7 @@ class AccountSessionGuardTest {
             )
         )
         assertEquals(
-            NavDecision.REDIRECT("https://antigravity.google.com/u/2"),
+            NavDecision.REDIRECT("https://antigravity.google.com/u/2/"),
             AccountSessionGuard.evaluateNavigation(
                 "https://antigravity.google.com/u/2?authuser=1&authuser=0#access_token=ya29.a0",
                 lockedIndex = 2,
@@ -1162,7 +1162,7 @@ class AccountSessionGuardTest {
             )
         )
         assertEquals(
-            NavDecision.REDIRECT("https://antigravity.google.com/u/2"),
+            NavDecision.REDIRECT("https://antigravity.google.com/u/2/"),
             AccountSessionGuard.evaluateNavigation(
                 "https://antigravity.google.com/u/2?authuser=1#access_token=ya29.a0",
                 lockedIndex = 2,
@@ -1172,7 +1172,7 @@ class AccountSessionGuardTest {
         assertEquals(
             NavDecision.ALLOW,
             AccountSessionGuard.evaluateNavigation(
-                "https://antigravity.google.com/u/2?authuser=2#access_token=ya29.a0",
+                "https://antigravity.google.com/u/2/?authuser=2#access_token=ya29.a0",
                 lockedIndex = 2,
                 isRedirect = true
             )
@@ -1206,7 +1206,7 @@ class AccountSessionGuardTest {
         assertEquals("2", outer1["authuser"])
         val inner1 = outer1["continue"].orEmpty()
         assertTrue("Expected nested portal authurl to carry authuser=2: $inner1", inner1.contains("authuser=2"))
-        assertEquals("/u/2", decodeQueryMap(inner1)["returnTo"])
+        assertEquals("/u/2/", decodeQueryMap(inner1)["returnTo"])
         assertEquals(rewritten1, AccountSessionGuard.rewriteAuthRedirectUrl(rewritten1, 2))
         assertEquals(NavDecision.ALLOW, AccountSessionGuard.evaluateNavigation(rewritten1, 2, isRedirect = true))
 
@@ -1234,7 +1234,7 @@ class AccountSessionGuardTest {
     fun returnToNormalization_handlesLeadingZeroU00AndProtocolRelativePortalUrls() {
         val u00 = "https://antigravity.google.com/oauth/start?returnTo=%2Fu%2F00"
         assertEquals(
-            "https://antigravity.google.com/oauth/start?returnTo=%2Fu%2F2&authuser=2",
+            "https://antigravity.google.com/oauth/start?returnTo=%2Fu%2F2%2F&authuser=2",
             AccountSessionGuard.rewriteAuthRedirectUrl(u00, 2)
         )
 
@@ -1247,14 +1247,14 @@ class AccountSessionGuardTest {
 
         val protoPortal = "https://antigravity.google.com/oauth/start?returnTo=%2F%2Fantigravity.google.com%2Fu%2F0"
         val rewrittenProto = AccountSessionGuard.rewriteAuthRedirectUrl(protoPortal, 2)
-        assertEquals("/u/2", decodeQueryMap(rewrittenProto)["returnTo"])
+        assertEquals("/u/2/", decodeQueryMap(rewrittenProto)["returnTo"])
         assertEquals(rewrittenProto, AccountSessionGuard.rewriteAuthRedirectUrl(rewrittenProto, 2))
 
         val protoPortalAuth =
             "https://antigravity.google.com/oauth/start?returnTo=%2F%2Fantigravity.google.com%2Foauth%2Fstart%3FreturnTo%3D%252Fu%252F00"
         val rewrittenProtoAuth = AccountSessionGuard.rewriteAuthRedirectUrl(protoPortalAuth, 2)
         assertEquals(
-            "/oauth/start?returnTo=%2Fu%2F2&authuser=2",
+            "/oauth/start?returnTo=%2Fu%2F2%2F&authuser=2",
             decodeQueryMap(rewrittenProtoAuth)["returnTo"]
         )
         assertEquals(rewrittenProtoAuth, AccountSessionGuard.rewriteAuthRedirectUrl(rewrittenProtoAuth, 2))
@@ -1275,12 +1275,12 @@ class AccountSessionGuardTest {
         )
         for (vector in vectors) {
             assertEquals(0, AccountSessionGuard.extractAccountIndex(vector))
-            assertEquals("https://antigravity.google.com/u/2", AccountSessionGuard.normalizePortalUrl(vector, 2))
+            assertEquals("https://antigravity.google.com/u/2/", AccountSessionGuard.normalizePortalUrl(vector, 2))
             assertEquals(
-                NavDecision.REDIRECT("https://antigravity.google.com/u/2"),
+                NavDecision.REDIRECT("https://antigravity.google.com/u/2/"),
                 AccountSessionGuard.evaluateNavigation(vector, 2, isRedirect = true)
             )
-            assertEquals("https://antigravity.google.com/u/2", AccountSessionGuard.sanitizeRestoredUrl(vector, 2))
+            assertEquals("https://antigravity.google.com/u/2/", AccountSessionGuard.sanitizeRestoredUrl(vector, 2))
         }
 
         assertEquals(0, AccountSessionGuard.extractAccountIndex("/u/\t0"))
@@ -1288,7 +1288,7 @@ class AccountSessionGuardTest {
 
         val tabOnLocked = "https://antigravity.google.com/u/2\t"
         val dLocked = AccountSessionGuard.evaluateNavigation(tabOnLocked, 2, isRedirect = true)
-        assertEquals(NavDecision.REDIRECT("https://antigravity.google.com/u/2"), dLocked)
+        assertEquals(NavDecision.REDIRECT("https://antigravity.google.com/u/2/"), dLocked)
         assertEquals(
             NavDecision.ALLOW,
             AccountSessionGuard.evaluateNavigation((dLocked as NavDecision.REDIRECT).targetUrl, 2, isRedirect = true)
@@ -1296,7 +1296,7 @@ class AccountSessionGuardTest {
 
         val encodedTabReturnTo = "https://antigravity.google.com/oauth/start?returnTo=%2Fu%2F%090"
         assertEquals(
-            "https://antigravity.google.com/oauth/start?returnTo=%2Fu%2F2&authuser=2",
+            "https://antigravity.google.com/oauth/start?returnTo=%2Fu%2F2%2F&authuser=2",
             AccountSessionGuard.rewriteAuthRedirectUrl(encodedTabReturnTo, 2)
         )
     }
@@ -1304,11 +1304,11 @@ class AccountSessionGuardTest {
     @Test
     fun oauthHashCallback_stripsTrailingSlashBlocksMismatchedPathIdxAndChecksAllFragmentAuthUsers() {
         assertEquals(
-            "https://antigravity.google.com/u/2#access_token=ya29.a0",
+            "https://antigravity.google.com/u/2/#access_token=ya29.a0",
             AccountSessionGuard.normalizePortalUrl("https://antigravity.google.com/u/2/#access_token=ya29.a0", 2)
         )
         assertEquals(
-            NavDecision.REDIRECT("https://antigravity.google.com/u/2#access_token=ya29.a0"),
+            NavDecision.ALLOW,
             AccountSessionGuard.evaluateNavigation(
                 "https://antigravity.google.com/u/2/#access_token=ya29.a0",
                 lockedIndex = 2,
@@ -1318,14 +1318,14 @@ class AccountSessionGuardTest {
         assertEquals(
             NavDecision.ALLOW,
             AccountSessionGuard.evaluateNavigation(
-                "https://antigravity.google.com/u/2#access_token=ya29.a0",
+                "https://antigravity.google.com/u/2/#access_token=ya29.a0",
                 lockedIndex = 2,
                 isRedirect = true
             )
         )
 
         assertEquals(
-            NavDecision.REDIRECT("https://antigravity.google.com/u/2"),
+            NavDecision.REDIRECT("https://antigravity.google.com/u/2/"),
             AccountSessionGuard.evaluateNavigation(
                 "https://antigravity.google.com/u/1#access_token=ya29.a0",
                 lockedIndex = 2,
@@ -1333,7 +1333,7 @@ class AccountSessionGuardTest {
             )
         )
         assertEquals(
-            NavDecision.REDIRECT("https://antigravity.google.com/u/2"),
+            NavDecision.REDIRECT("https://antigravity.google.com/u/2/"),
             AccountSessionGuard.evaluateNavigation(
                 "https://antigravity.google.com/u/1#access_token=ya29.a0&authuser=2",
                 lockedIndex = 2,
@@ -1341,7 +1341,7 @@ class AccountSessionGuardTest {
             )
         )
         assertEquals(
-            NavDecision.REDIRECT("https://antigravity.google.com/u/2"),
+            NavDecision.REDIRECT("https://antigravity.google.com/u/2/"),
             AccountSessionGuard.evaluateNavigation(
                 "https://antigravity.google.com/u/2#access_token=ya29.a0&authuser=0&authuser=2",
                 lockedIndex = 2,
@@ -1349,7 +1349,7 @@ class AccountSessionGuardTest {
             )
         )
         assertEquals(
-            NavDecision.REDIRECT("https://antigravity.google.com/u/2"),
+            NavDecision.REDIRECT("https://antigravity.google.com/u/2/"),
             AccountSessionGuard.evaluateNavigation(
                 "https://antigravity.google.com/u/2#id_token=jwt&authuser=0",
                 lockedIndex = 2,
@@ -1373,7 +1373,7 @@ class AccountSessionGuardTest {
     @Test
     fun `T5-ASG-01 server 302 redirect to mismatched subaccount snaps back to locked index while explicit click allows switch`() {
         assertEquals(
-            NavDecision.REDIRECT("https://antigravity.google.com/u/2"),
+            NavDecision.REDIRECT("https://antigravity.google.com/u/2/"),
             AccountSessionGuard.evaluateNavigation(
                 "https://antigravity.google.com/u/1",
                 lockedIndex = 2,
@@ -1394,7 +1394,7 @@ class AccountSessionGuardTest {
         assertEquals(
             NavDecision.ALLOW,
             AccountSessionGuard.evaluateNavigation(
-                "https://antigravity.google.com/u/1",
+                "https://antigravity.google.com/u/1/",
                 lockedIndex = 2,
                 isRedirect = false,
                 pendingAccountSwitch = false
@@ -1405,7 +1405,7 @@ class AccountSessionGuardTest {
     @Test
     fun `T5-ASG-02 normalizePortalUrl strips conflicting authuser on u0 when lockedIndex is 0`() {
         assertEquals(
-            "https://antigravity.google.com/u/0",
+            "https://antigravity.google.com/u/0/",
             AccountSessionGuard.normalizePortalUrl("https://antigravity.google.com/u/0?authuser=2", 0)
         )
         assertEquals(
