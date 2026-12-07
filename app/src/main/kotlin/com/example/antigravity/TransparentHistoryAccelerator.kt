@@ -296,8 +296,9 @@ object TransparentHistoryAccelerator {
         )
     }
 
-    fun buildAcceleratorJs(bridgeConnected: Boolean): String {
+    fun buildAcceleratorJs(bridgeConnected: Boolean, localRelayPort: Int = LocalChannelMultiplexer.localRelayPort): String {
         val stateLiteral = if (bridgeConnected) "true" else "false"
+        val portLiteral = if (localRelayPort > 0) localRelayPort.toString() else "0"
         return """
 (function() {
     try {
@@ -305,6 +306,9 @@ object TransparentHistoryAccelerator {
         if (host !== '$PORTAL_HOST') return;
 
         window.__agyLocalBridgeConnected = $stateLiteral;
+        if ($portLiteral > 0) {
+            window.__agyLocalRelayPort = $portLiteral;
+        }
         if (window.__agyLocalAccelInstalled) return;
         window.__agyLocalAccelInstalled = true;
 
@@ -607,6 +611,154 @@ object TransparentHistoryAccelerator {
                 return merged;
             }
 
+            var localSuccessCount = 0;
+            var localRevealScheduled = false;
+            function maybeRevealLocalWorkspace() {
+                localSuccessCount++;
+                if (localSuccessCount < 2 || localRevealScheduled) return;
+                localRevealScheduled = true;
+                setTimeout(function() {
+                    try {
+                        if (!window.__agyLocalBridgeConnected) return;
+                        var iframes = document.querySelectorAll('iframe.dimmed');
+                        for (var i = 0; i < iframes.length; i++) {
+                            iframes[i].classList.remove('dimmed');
+                        }
+                        var overlays = document.querySelectorAll('.loading-overlay');
+                        for (var j = 0; j < overlays.length; j++) {
+                            overlays[j].style.display = 'none';
+                        }
+                    } catch (e) {}
+                }, 400);
+            }
+
+            function base64ToUint8(b64) {
+                if (!b64) return new Uint8Array(0);
+                var bin = atob(b64);
+                var n = bin.length;
+                var out = new Uint8Array(n);
+                for (var i = 0; i < n; i++) out[i] = bin.charCodeAt(i);
+                return out;
+            }
+
+            var muxWs = null;
+            var muxWsConnecting = false;
+            var muxWsWaiters = [];
+            var muxNextId = 1;
+            var muxInflight = Object.create(null);
+
+            function flushMuxWaiters(ws, err) {
+                var list = muxWsWaiters.splice(0, muxWsWaiters.length);
+                for (var i = 0; i < list.length; i++) {
+                    try { list[i](ws, err); } catch (e) {}
+                }
+            }
+
+            function getMuxSocket(cb) {
+                var port = window.__agyLocalRelayPort || 0;
+                if (!port || typeof WebSocket !== 'function') {
+                    cb(null, new Error('no_mux_port'));
+                    return;
+                }
+                if (muxWs && muxWs.readyState === 1) {
+                    cb(muxWs, null);
+                    return;
+                }
+                muxWsWaiters.push(cb);
+                if (muxWsConnecting) return;
+                muxWsConnecting = true;
+                try {
+                    var ws = new WebSocket('ws://127.0.0.1:' + port + '/__agy_ls_mux');
+                    muxWs = ws;
+                    ws.onopen = function() {
+                        muxWsConnecting = false;
+                        flushMuxWaiters(ws, null);
+                    };
+                    ws.onmessage = function(ev) {
+                        var msg = null;
+                        try { msg = JSON.parse(ev.data); } catch (e) { return; }
+                        var entry = muxInflight[msg.id];
+                        if (!entry) return;
+                        if (msg.t === 'hdr') {
+                            entry.status = msg.status || 200;
+                            entry.headers = { 'content-type': msg.ct || 'application/proto' };
+                            if (entry.status >= 200 && entry.status < 300) {
+                                maybeRevealLocalWorkspace();
+                            }
+                        } else if (msg.t === 'data') {
+                            var chunk = base64ToUint8(msg.b64 || '');
+                            if (entry.isStream) {
+                                if (chunk.length > 0) {
+                                    entry.emittedAny = true;
+                                    var h = entry.sentHeaders ? undefined : entry.headers;
+                                    entry.sentHeaders = true;
+                                    entry.p1.postMessage({
+                                        sessionId: entry.sessionId,
+                                        id: entry.msgId,
+                                        kind: 'data',
+                                        chunk: chunk,
+                                        headers: h
+                                    }, [chunk.buffer]);
+                                }
+                            } else {
+                                entry.chunks = appendBytes(entry.chunks, chunk);
+                            }
+                        } else if (msg.t === 'end') {
+                            delete muxInflight[msg.id];
+                            if (entry.isStream) {
+                                entry.p1.postMessage({ sessionId: entry.sessionId, id: entry.msgId, kind: 'done' });
+                            } else {
+                                var full = entry.chunks || new Uint8Array(0);
+                                if (entry.status >= 400) {
+                                    var errTxt = '';
+                                    try { errTxt = new TextDecoder().decode(full); } catch (e) {}
+                                    entry.p1.postMessage({
+                                        sessionId: entry.sessionId,
+                                        id: entry.msgId,
+                                        kind: 'error',
+                                        status: entry.status,
+                                        errorText: errTxt || ('HTTP ' + entry.status)
+                                    });
+                                } else {
+                                    entry.emittedAny = true;
+                                    entry.p1.postMessage({
+                                        sessionId: entry.sessionId,
+                                        id: entry.msgId,
+                                        kind: 'data',
+                                        chunk: full,
+                                        headers: entry.headers
+                                    }, [full.buffer]);
+                                }
+                            }
+                            entry.onFinish();
+                        } else if (msg.t === 'err') {
+                            delete muxInflight[msg.id];
+                            entry.onError(new Error(msg.msg || 'mux_err'), entry.emittedAny);
+                        }
+                    };
+                    ws.onerror = function() {
+                        muxWsConnecting = false;
+                        if (muxWs === ws) muxWs = null;
+                        flushMuxWaiters(null, new Error('ws_error'));
+                    };
+                    ws.onclose = function() {
+                        muxWsConnecting = false;
+                        if (muxWs === ws) muxWs = null;
+                        flushMuxWaiters(null, new Error('ws_closed'));
+                        var keys = Object.keys(muxInflight);
+                        for (var i = 0; i < keys.length; i++) {
+                            var ent = muxInflight[keys[i]];
+                            delete muxInflight[keys[i]];
+                            if (ent) ent.onError(new Error('ws_closed'), ent.emittedAny);
+                        }
+                    };
+                } catch (e) {
+                    muxWsConnecting = false;
+                    muxWs = null;
+                    flushMuxWaiters(null, e);
+                }
+            }
+
             window.MessageChannel = function() {
                 var mc = new OrigMessageChannel();
                 var p1 = mc.port1;
@@ -629,9 +781,88 @@ object TransparentHistoryAccelerator {
                     }
                     if ((d.kind !== 'unary' && d.kind !== 'stream') ||
                         !window.__agyLocalBridgeConnected ||
-                        !window.__agyLocalRpc ||
                         typeof d.path !== 'string' ||
                         d.path.indexOf('/exa.language_server_pb.') !== 0) {
+                        return origHandler ? origHandler.call(p1, ev) : undefined;
+                    }
+
+                    var isStream = (d.kind === 'stream');
+                    var rawBody = d.body instanceof Uint8Array ? d.body : (d.body ? new Uint8Array(d.body) : new Uint8Array(0));
+                    var wireBody = isStream ? wrapConnectEnvelope(rawBody) : rawBody;
+                    var inCt = (d.headers && (d.headers['content-type'] || d.headers['Content-Type'])) || 'application/proto';
+                    var outCt = isStream
+                        ? (inCt.indexOf('connect+') >= 0 ? inCt : (inCt.indexOf('json') >= 0 ? 'application/connect+json' : 'application/connect+proto'))
+                        : inCt;
+
+                    if (window.__agyLocalRelayPort > 0 && typeof WebSocket === 'function') {
+                        var muxId = muxNextId++;
+                        var aborted = false;
+                        localAborts[d.id] = {
+                            abort: function() {
+                                aborted = true;
+                                if (muxInflight[muxId]) {
+                                    delete muxInflight[muxId];
+                                    if (muxWs && muxWs.readyState === 1) {
+                                        try { muxWs.send(JSON.stringify({ t: 'abort', id: muxId })); } catch (e) {}
+                                    }
+                                }
+                            }
+                        };
+                        getMuxSocket(function(ws, err) {
+                            if (aborted) return;
+                            if (!ws || err) {
+                                if (localAborts[d.id]) delete localAborts[d.id];
+                                if (origHandler) { try { origHandler.call(p1, ev); return; } catch (e) {} }
+                                p1.postMessage({ sessionId: d.sessionId, id: d.id, kind: 'error', status: 503, errorText: String(err || 'ws_unavailable') });
+                                return;
+                            }
+                            muxInflight[muxId] = {
+                                id: muxId,
+                                p1: p1,
+                                sessionId: d.sessionId,
+                                msgId: d.id,
+                                isStream: isStream,
+                                status: 200,
+                                headers: { 'content-type': outCt },
+                                sentHeaders: false,
+                                emittedAny: false,
+                                chunks: null,
+                                onFinish: function() {
+                                    if (localAborts[d.id]) delete localAborts[d.id];
+                                },
+                                onError: function(errObj, emitted) {
+                                    if (localAborts[d.id]) delete localAborts[d.id];
+                                    if (aborted) return;
+                                    if (!emitted && origHandler) {
+                                        try { origHandler.call(p1, ev); return; } catch (e) {}
+                                    }
+                                    p1.postMessage({
+                                        sessionId: d.sessionId,
+                                        id: d.id,
+                                        kind: 'error',
+                                        status: 503,
+                                        errorText: String(errObj || 'mux_err')
+                                    });
+                                }
+                            };
+                            try {
+                                ws.send(JSON.stringify({
+                                    t: 'req',
+                                    id: muxId,
+                                    path: d.path,
+                                    ct: outCt,
+                                    b64: uint8ToBase64(wireBody)
+                                }));
+                            } catch (sendErr) {
+                                var ent = muxInflight[muxId];
+                                delete muxInflight[muxId];
+                                if (ent) ent.onError(sendErr, false);
+                            }
+                        });
+                        return;
+                    }
+
+                    if (!window.__agyLocalRpc) {
                         return origHandler ? origHandler.call(p1, ev) : undefined;
                     }
 
@@ -639,9 +870,6 @@ object TransparentHistoryAccelerator {
                     var ac = typeof AbortController === 'function' ? new AbortController() : null;
                     if (ac) localAborts[d.id] = ac;
 
-                    var isStream = (d.kind === 'stream');
-                    var rawBody = d.body instanceof Uint8Array ? d.body : (d.body ? new Uint8Array(d.body) : new Uint8Array(0));
-                    var wireBody = isStream ? wrapConnectEnvelope(rawBody) : rawBody;
                     try {
                         window.__agyLocalRpc.stashBody(reqId, uint8ToBase64(wireBody));
                     } catch (e) {
@@ -649,10 +877,6 @@ object TransparentHistoryAccelerator {
                         return origHandler ? origHandler.call(p1, ev) : undefined;
                     }
 
-                    var inCt = (d.headers && (d.headers['content-type'] || d.headers['Content-Type'])) || 'application/proto';
-                    var outCt = isStream
-                        ? (inCt.indexOf('connect+') >= 0 ? inCt : (inCt.indexOf('json') >= 0 ? 'application/connect+json' : 'application/connect+proto'))
-                        : inCt;
                     var reqHeaders = {
                         'Content-Type': outCt,
                         'Connect-Protocol-Version': '1',

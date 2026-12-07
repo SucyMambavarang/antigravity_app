@@ -28,7 +28,10 @@ import java.net.Socket
 import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.net.URL
+import java.security.MessageDigest
+import java.util.Base64
 import java.util.concurrent.Callable
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorCompletionService
 import java.util.concurrent.ExecutorService
@@ -38,6 +41,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import org.json.JSONObject
 
 enum class LinkKind {
     WIRED,
@@ -1866,6 +1870,12 @@ internal class LoopbackRelayServer(
             }
             client.soTimeout = 0
 
+            val headerPreview = String(headerBytes, Charsets.ISO_8859_1)
+            if (headerPreview.startsWith("GET /__agy_ls_mux ")) {
+                handleLsWebSocketMux(context, client, clientIn, clientOut, headerPreview)
+                return
+            }
+
             val upstreamBridge = openBridgeSocket(context, null)
             if (upstreamBridge != null) {
                 try {
@@ -2078,5 +2088,213 @@ internal class LoopbackRelayServer(
             }
         }
         return buf.size
+    }
+
+    private fun handleLsWebSocketMux(
+        context: Context?,
+        client: Socket,
+        clientIn: InputStream,
+        clientOut: OutputStream,
+        headerStr: String
+    ) {
+        var wsKey: String? = null
+        for (line in headerStr.split("\r\n")) {
+            val idx = line.indexOf(':')
+            if (idx > 0 && line.substring(0, idx).trim().equals("Sec-WebSocket-Key", ignoreCase = true)) {
+                wsKey = line.substring(idx + 1).trim()
+                break
+            }
+        }
+        if (wsKey.isNullOrBlank()) {
+            sendBadGatewayAndClose(client, clientOut)
+            return
+        }
+
+        val sha1 = MessageDigest.getInstance("SHA-1")
+            .digest((wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").toByteArray(Charsets.ISO_8859_1))
+        val accept = Base64.getEncoder().encodeToString(sha1)
+        val handshake = "HTTP/1.1 101 Switching Protocols\r\n" +
+            "Upgrade: websocket\r\n" +
+            "Connection: Upgrade\r\n" +
+            "Sec-WebSocket-Accept: $accept\r\n\r\n"
+        clientOut.write(handshake.toByteArray(Charsets.ISO_8859_1))
+        clientOut.flush()
+
+        val wsWriteLock = Any()
+        val activeStreams = ConcurrentHashMap<Int, BridgeStreamResult>()
+        val closed = AtomicBoolean(false)
+
+        fun sendWsFrame(opcode: Int, payload: ByteArray) {
+            if (closed.get()) return
+            synchronized(wsWriteLock) {
+                if (closed.get()) return
+                try {
+                    clientOut.write(0x80 or (opcode and 0x0f))
+                    val len = payload.size
+                    when {
+                        len < 126 -> clientOut.write(len)
+                        len <= 65535 -> {
+                            clientOut.write(126)
+                            clientOut.write((len ushr 8) and 0xff)
+                            clientOut.write(len and 0xff)
+                        }
+                        else -> {
+                            clientOut.write(127)
+                            val longLen = len.toLong()
+                            for (shift in 56 downTo 0 step 8) {
+                                clientOut.write(((longLen ushr shift) and 0xffL).toInt())
+                            }
+                        }
+                    }
+                    if (len > 0) clientOut.write(payload)
+                    clientOut.flush()
+                } catch (_: Exception) {
+                    closed.set(true)
+                }
+            }
+        }
+
+        fun sendJson(obj: JSONObject) {
+            sendWsFrame(0x1, obj.toString().toByteArray(Charsets.UTF_8))
+        }
+
+        val msgBuf = ByteArrayOutputStream(4096)
+        try {
+            while (!closed.get() && !client.isClosed) {
+                val b0 = clientIn.read()
+                if (b0 == -1) break
+                val b1 = clientIn.read()
+                if (b1 == -1) break
+                val fin = (b0 and 0x80) != 0
+                val opcode = b0 and 0x0f
+                val masked = (b1 and 0x80) != 0
+                var len = (b1 and 0x7f).toLong()
+                if (len == 126L) {
+                    val h0 = clientIn.read(); val h1 = clientIn.read()
+                    if (h0 == -1 || h1 == -1) break
+                    len = ((h0 shl 8) or h1).toLong()
+                } else if (len == 127L) {
+                    var l = 0L
+                    for (i in 0 until 8) {
+                        val b = clientIn.read()
+                        if (b == -1) { l = -1L; break }
+                        l = (l shl 8) or (b.toLong() and 0xffL)
+                    }
+                    if (l < 0L) break
+                    len = l
+                }
+                if (len > 16L * 1024L * 1024L) break
+                val mask = ByteArray(4)
+                if (masked) {
+                    var read = 0
+                    while (read < 4) {
+                        val n = clientIn.read(mask, read, 4 - read)
+                        if (n <= 0) break
+                        read += n
+                    }
+                    if (read < 4) break
+                }
+                val payloadLen = len.toInt()
+                val payload = ByteArray(payloadLen)
+                var read = 0
+                while (read < payloadLen) {
+                    val n = clientIn.read(payload, read, payloadLen - read)
+                    if (n <= 0) break
+                    read += n
+                }
+                if (read < payloadLen) break
+                if (masked) {
+                    for (i in 0 until payloadLen) {
+                        payload[i] = (payload[i].toInt() xor mask[i and 3].toInt()).toByte()
+                    }
+                }
+
+                when (opcode) {
+                    0x8 -> break
+                    0x9 -> sendWsFrame(0xA, payload)
+                    0xA -> {}
+                    0x0, 0x1 -> {
+                        if (payloadLen > 0) msgBuf.write(payload)
+                        if (fin) {
+                            val text = msgBuf.toString("UTF-8")
+                            msgBuf.reset()
+                            val obj = try { JSONObject(text) } catch (_: Exception) { null } ?: continue
+                            val type = obj.optString("t", "")
+                            val id = obj.optInt("id", -1)
+                            if (id < 0) continue
+                            if (type == "abort") {
+                                activeStreams.remove(id)?.let { s ->
+                                    try { s.inputStream.close() } catch (_: Exception) {}
+                                }
+                            } else if (type == "req") {
+                                val path = obj.optString("path", "").trimStart('/')
+                                val ct = obj.optString("ct", "application/proto")
+                                val b64 = obj.optString("b64", "")
+                                workerPool.execute {
+                                    var streamRes: BridgeStreamResult? = null
+                                    try {
+                                        if (context == null) {
+                                            sendJson(JSONObject().apply {
+                                                put("t", "err"); put("id", id); put("status", 503); put("msg", "no_context")
+                                            })
+                                            return@execute
+                                        }
+                                        val bodyBytes = if (b64.isEmpty()) ByteArray(0) else Base64.getDecoder().decode(b64)
+                                        streamRes = LocalChannelMultiplexer.openBridgeStreamingPost(
+                                            context = context,
+                                            path = "/api/ls/$path",
+                                            contentType = ct,
+                                            connectProtocolVersion = "1",
+                                            body = bodyBytes,
+                                            timeoutMs = 60_000
+                                        )
+                                        if (streamRes == null) {
+                                            sendJson(JSONObject().apply {
+                                                put("t", "err"); put("id", id); put("status", 503); put("msg", "bridge_unavailable")
+                                            })
+                                            return@execute
+                                        }
+                                        activeStreams[id] = streamRes
+                                        sendJson(JSONObject().apply {
+                                            put("t", "hdr"); put("id", id); put("status", streamRes.statusCode); put("ct", streamRes.contentType)
+                                        })
+                                        val buf = ByteArray(32768)
+                                        while (!closed.get()) {
+                                            val n = streamRes.inputStream.read(buf)
+                                            if (n <= 0) break
+                                            bytesCounter.addAndGet(n.toLong())
+                                            val chunkB64 = Base64.getEncoder().encodeToString(buf.copyOf(n))
+                                            sendJson(JSONObject().apply {
+                                                put("t", "data"); put("id", id); put("b64", chunkB64)
+                                            })
+                                        }
+                                        sendJson(JSONObject().apply {
+                                            put("t", "end"); put("id", id)
+                                        })
+                                    } catch (e: Exception) {
+                                        if (!closed.get()) {
+                                            sendJson(JSONObject().apply {
+                                                put("t", "err"); put("id", id); put("status", 503); put("msg", e.message ?: "stream_err")
+                                            })
+                                        }
+                                    } finally {
+                                        activeStreams.remove(id)
+                                        try { streamRes?.inputStream?.close() } catch (_: Exception) {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        } finally {
+            closed.set(true)
+            for (s in activeStreams.values) {
+                try { s.inputStream.close() } catch (_: Exception) {}
+            }
+            activeStreams.clear()
+            try { client.close() } catch (_: Exception) {}
+        }
     }
 }
