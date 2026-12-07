@@ -1778,6 +1778,8 @@ def _ensure_adb_reverse(
     creation_flags: int = 0,
     run_fn: Callable[..., Any] = subprocess.run,
 ) -> bool:
+    if ":" in serial:
+        return False
     rev_list = run_fn(
         [adb_bin, "-s", serial, "reverse", "--list"],
         capture_output=True,
