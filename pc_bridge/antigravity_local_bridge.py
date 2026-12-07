@@ -1577,92 +1577,6 @@ class TunnelTCPHandler(socketserver.BaseRequestHandler):
             pass
 
 
-def start_udp_discovery_responder(
-    http_port: int,
-    stop_event: threading.Event,
-    bind_host: str = "0.0.0.0",
-    udp_port: int = DISCOVERY_UDP_PORT,
-    ready_callback: Optional[Callable[[int], None]] = None,
-) -> None:
-    sock: Optional[socket.socket] = None
-    try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind((bind_host, udp_port))
-        sock.settimeout(0.5)
-        actual_port = sock.getsockname()[1]
-        if ready_callback is not None:
-            ready_callback(actual_port)
-        while not stop_event.is_set():
-            try:
-                data, addr = sock.recvfrom(1024)
-                if data and b"AGY_DISCOVER" in data:
-                    apk_meta = get_local_apk_metadata()
-                    reply = json.dumps(
-                        {
-                            "service": "antigravity-local-bridge",
-                            "version": BRIDGE_VERSION,
-                            "hostname": platform.node(),
-                            "port": http_port,
-                            "ips": get_local_ipv4_addresses(),
-                            "latestVersionCode": apk_meta.get("versionCode", 0),
-                        }
-                    ).encode("utf-8")
-                    sock.sendto(reply, addr)
-            except socket.timeout:
-                continue
-            except OSError:
-                continue
-    except OSError:
-        pass
-    finally:
-        _close_quietly(sock)
-
-
-def _is_emulator_serial(serial: str) -> bool:
-    return serial.startswith("emulator-") or serial.startswith("127.0.0.1:")
-
-
-def _parse_adb_devices(stdout: str) -> Set[str]:
-    serials: Set[str] = set()
-    for line in (stdout or "").splitlines()[1:]:
-        parts = line.strip().split()
-        if len(parts) >= 2 and parts[1] == "device":
-            serials.add(parts[0])
-    return serials
-
-
-def _has_adb_reverse_rule(stdout: str, port: int) -> bool:
-    return bool(re.search(rf"\btcp:{port}\s+tcp:{port}\b", stdout or ""))
-
-
-def _ensure_adb_reverse(
-    adb_bin: str,
-    serial: str,
-    port: int,
-    creation_flags: int = 0,
-    run_fn: Callable[..., Any] = subprocess.run,
-) -> bool:
-    rev_list = run_fn(
-        [adb_bin, "-s", serial, "reverse", "--list"],
-        capture_output=True,
-        text=True,
-        timeout=3,
-        creationflags=creation_flags,
-    )
-    if rev_list.returncode == 0 and _has_adb_reverse_rule(rev_list.stdout or "", port):
-        return True
-    proc = run_fn(
-        [adb_bin, "-s", serial, "reverse", f"tcp:{port}", f"tcp:{port}"],
-        capture_output=True,
-        text=True,
-        timeout=3,
-        creationflags=creation_flags,
-    )
-    return proc.returncode == 0
-
-
-
     @staticmethod
     def _discover_active_language_server() -> Optional[Tuple[int, str]]:
         daemon_dir = Path.home() / ".gemini" / "antigravity" / "daemon"
@@ -1796,6 +1710,93 @@ def _ensure_adb_reverse(
                     conn.close()
                 except Exception:
                     pass
+
+
+def start_udp_discovery_responder(
+    http_port: int,
+    stop_event: threading.Event,
+    bind_host: str = "0.0.0.0",
+    udp_port: int = DISCOVERY_UDP_PORT,
+    ready_callback: Optional[Callable[[int], None]] = None,
+) -> None:
+    sock: Optional[socket.socket] = None
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind((bind_host, udp_port))
+        sock.settimeout(0.5)
+        actual_port = sock.getsockname()[1]
+        if ready_callback is not None:
+            ready_callback(actual_port)
+        while not stop_event.is_set():
+            try:
+                data, addr = sock.recvfrom(1024)
+                if data and b"AGY_DISCOVER" in data:
+                    apk_meta = get_local_apk_metadata()
+                    reply = json.dumps(
+                        {
+                            "service": "antigravity-local-bridge",
+                            "version": BRIDGE_VERSION,
+                            "hostname": platform.node(),
+                            "port": http_port,
+                            "ips": get_local_ipv4_addresses(),
+                            "latestVersionCode": apk_meta.get("versionCode", 0),
+                        }
+                    ).encode("utf-8")
+                    sock.sendto(reply, addr)
+            except socket.timeout:
+                continue
+            except OSError:
+                continue
+    except OSError:
+        pass
+    finally:
+        _close_quietly(sock)
+
+
+def _is_emulator_serial(serial: str) -> bool:
+    return serial.startswith("emulator-") or serial.startswith("127.0.0.1:")
+
+
+def _parse_adb_devices(stdout: str) -> Set[str]:
+    serials: Set[str] = set()
+    for line in (stdout or "").splitlines()[1:]:
+        parts = line.strip().split()
+        if len(parts) >= 2 and parts[1] == "device":
+            serials.add(parts[0])
+    return serials
+
+
+def _has_adb_reverse_rule(stdout: str, port: int) -> bool:
+    return bool(re.search(rf"\btcp:{port}\s+tcp:{port}\b", stdout or ""))
+
+
+def _ensure_adb_reverse(
+    adb_bin: str,
+    serial: str,
+    port: int,
+    creation_flags: int = 0,
+    run_fn: Callable[..., Any] = subprocess.run,
+) -> bool:
+    rev_list = run_fn(
+        [adb_bin, "-s", serial, "reverse", "--list"],
+        capture_output=True,
+        text=True,
+        timeout=3,
+        creationflags=creation_flags,
+    )
+    if rev_list.returncode == 0 and _has_adb_reverse_rule(rev_list.stdout or "", port):
+        return True
+    proc = run_fn(
+        [adb_bin, "-s", serial, "reverse", f"tcp:{port}", f"tcp:{port}"],
+        capture_output=True,
+        text=True,
+        timeout=3,
+        creationflags=creation_flags,
+    )
+    return proc.returncode == 0
+
+
 
 class AdbSyncState:
     def __init__(self) -> None:

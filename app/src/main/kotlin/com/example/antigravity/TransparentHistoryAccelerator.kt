@@ -570,8 +570,16 @@ object TransparentHistoryAccelerator {
                 return btoa(parts.join(''));
             }
 
+            function isAlreadyConnectEnveloped(u8) {
+                if (!u8 || u8.length < 5) return false;
+                if (u8[0] !== 0 && u8[0] !== 1) return false;
+                var frameLen = ((u8[1] << 24) | (u8[2] << 16) | (u8[3] << 8) | u8[4]) >>> 0;
+                return frameLen === (u8.length - 5);
+            }
+
             function wrapConnectEnvelope(u8) {
                 var body = u8 || new Uint8Array(0);
+                if (isAlreadyConnectEnveloped(body)) return body;
                 var n = body.length;
                 var out = new Uint8Array(5 + n);
                 out[0] = 0;
@@ -635,8 +643,11 @@ object TransparentHistoryAccelerator {
                     }
 
                     var inCt = (d.headers && (d.headers['content-type'] || d.headers['Content-Type'])) || 'application/proto';
+                    var outCt = isStream
+                        ? (inCt.indexOf('connect+') >= 0 ? inCt : (inCt.indexOf('json') >= 0 ? 'application/connect+json' : 'application/connect+proto'))
+                        : inCt;
                     var reqHeaders = {
-                        'Content-Type': isStream ? 'application/connect+proto' : inCt,
+                        'Content-Type': outCt,
                         'Connect-Protocol-Version': '1',
                         'X-Agy-Req-Id': reqId
                     };
