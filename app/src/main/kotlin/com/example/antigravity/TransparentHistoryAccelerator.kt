@@ -704,21 +704,59 @@ object TransparentHistoryAccelerator {
                             throw new Error('no_stream_reader');
                         }
                         var reader = resp.body.getReader();
-                        var buf = new Uint8Array(0);
+                        var chunks = [];
+                        var totalLen = 0;
                         var sentHeaders = false;
                         var finished = false;
+
+                        function peekHeader5() {
+                            var out = new Uint8Array(5);
+                            var filled = 0;
+                            for (var ci = 0; ci < chunks.length && filled < 5; ci++) {
+                                var c = chunks[ci];
+                                var take = Math.min(5 - filled, c.length);
+                                out.set(c.subarray(0, take), filled);
+                                filled += take;
+                            }
+                            return out;
+                        }
+
+                        function consumeBytes(n) {
+                            var out = new Uint8Array(n);
+                            var offset = 0;
+                            while (offset < n && chunks.length > 0) {
+                                var head = chunks[0];
+                                var need = n - offset;
+                                if (head.length <= need) {
+                                    out.set(head, offset);
+                                    offset += head.length;
+                                    chunks.shift();
+                                } else {
+                                    out.set(head.subarray(0, need), offset);
+                                    chunks[0] = head.subarray(need);
+                                    offset += need;
+                                }
+                            }
+                            totalLen -= n;
+                            return out;
+                        }
 
                         function pump() {
                             return reader.read().then(function(step) {
                                 if (ac && ac.signal.aborted) return;
                                 if (step.value && step.value.length) {
-                                    buf = appendBytes(buf, step.value);
-                                    while (buf.length >= 5) {
-                                        var flags = buf[0];
-                                        var frameLen = ((buf[1] << 24) | (buf[2] << 16) | (buf[3] << 8) | buf[4]) >>> 0;
-                                        if (buf.length < 5 + frameLen) break;
-                                        var framePayload = buf.slice(5, 5 + frameLen);
-                                        buf = buf.slice(5 + frameLen);
+                                    chunks.push(step.value);
+                                    totalLen += step.value.length;
+                                    while (totalLen >= 5) {
+                                        var hdr5 = peekHeader5();
+                                        var flags = hdr5[0];
+                                        var frameLen = ((hdr5[1] << 24) | (hdr5[2] << 16) | (hdr5[3] << 8) | hdr5[4]) >>> 0;
+                                        if (flags > 3 || frameLen > 67108864) {
+                                            throw new Error('invalid_connect_frame');
+                                        }
+                                        if (totalLen < 5 + frameLen) break;
+                                        consumeBytes(5);
+                                        var framePayload = frameLen > 0 ? consumeBytes(frameLen) : new Uint8Array(0);
                                         if ((flags & 2) !== 0) {
                                             finished = true;
                                             var errObj = null;
