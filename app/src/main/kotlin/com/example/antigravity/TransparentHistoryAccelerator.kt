@@ -254,7 +254,14 @@ object TransparentHistoryAccelerator {
                     ByteArrayInputStream(fb.body.toByteArray(Charsets.UTF_8))
                 )
             }
-            val respHeaders = LinkedHashMap(streamRes.headers)
+            val respHeaders = LinkedHashMap<String, String>()
+            for ((k, v) in streamRes.headers) {
+                if (!k.equals("Transfer-Encoding", ignoreCase = true) &&
+                    !k.equals("Content-Length", ignoreCase = true)
+                ) {
+                    respHeaders[k] = v
+                }
+            }
             respHeaders["Access-Control-Allow-Origin"] = "*"
             respHeaders["Cache-Control"] = "no-store"
             return WebResourceResponse(
