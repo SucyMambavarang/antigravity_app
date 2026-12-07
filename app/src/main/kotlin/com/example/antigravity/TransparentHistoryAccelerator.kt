@@ -704,98 +704,26 @@ object TransparentHistoryAccelerator {
                             throw new Error('no_stream_reader');
                         }
                         var reader = resp.body.getReader();
-                        var chunks = [];
-                        var totalLen = 0;
                         var sentHeaders = false;
-                        var finished = false;
-
-                        function peekHeader5() {
-                            var out = new Uint8Array(5);
-                            var filled = 0;
-                            for (var ci = 0; ci < chunks.length && filled < 5; ci++) {
-                                var c = chunks[ci];
-                                var take = Math.min(5 - filled, c.length);
-                                out.set(c.subarray(0, take), filled);
-                                filled += take;
-                            }
-                            return out;
-                        }
-
-                        function consumeBytes(n) {
-                            var out = new Uint8Array(n);
-                            var offset = 0;
-                            while (offset < n && chunks.length > 0) {
-                                var head = chunks[0];
-                                var need = n - offset;
-                                if (head.length <= need) {
-                                    out.set(head, offset);
-                                    offset += head.length;
-                                    chunks.shift();
-                                } else {
-                                    out.set(head.subarray(0, need), offset);
-                                    chunks[0] = head.subarray(need);
-                                    offset += need;
-                                }
-                            }
-                            totalLen -= n;
-                            return out;
-                        }
 
                         function pump() {
                             return reader.read().then(function(step) {
                                 if (ac && ac.signal.aborted) return;
                                 if (step.value && step.value.length) {
-                                    chunks.push(step.value);
-                                    totalLen += step.value.length;
-                                    while (totalLen >= 5) {
-                                        var hdr5 = peekHeader5();
-                                        var flags = hdr5[0];
-                                        var frameLen = ((hdr5[1] << 24) | (hdr5[2] << 16) | (hdr5[3] << 8) | hdr5[4]) >>> 0;
-                                        if (flags > 3 || frameLen > 67108864) {
-                                            throw new Error('invalid_connect_frame');
-                                        }
-                                        if (totalLen < 5 + frameLen) break;
-                                        consumeBytes(5);
-                                        var framePayload = frameLen > 0 ? consumeBytes(frameLen) : new Uint8Array(0);
-                                        if ((flags & 2) !== 0) {
-                                            finished = true;
-                                            var errObj = null;
-                                            try {
-                                                var txt = new TextDecoder().decode(framePayload);
-                                                var parsed = JSON.parse(txt || '{}');
-                                                if (parsed && parsed.error) errObj = parsed.error;
-                                            } catch (e) {}
-                                            if (errObj) {
-                                                p1.postMessage({
-                                                    sessionId: d.sessionId,
-                                                    id: d.id,
-                                                    kind: 'error',
-                                                    status: 500,
-                                                    errorText: errObj.message || 'stream_error'
-                                                });
-                                            } else {
-                                                p1.postMessage({ sessionId: d.sessionId, id: d.id, kind: 'done' });
-                                            }
-                                            return;
-                                        }
-                                        if (framePayload.length > 0) {
-                                            emittedAny = true;
-                                            var hToSend = sentHeaders ? undefined : outHeaders;
-                                            sentHeaders = true;
-                                            p1.postMessage({
-                                                sessionId: d.sessionId,
-                                                id: d.id,
-                                                kind: 'data',
-                                                chunk: framePayload,
-                                                headers: hToSend
-                                            }, [framePayload.buffer]);
-                                        }
-                                    }
+                                    emittedAny = true;
+                                    var hToSend = sentHeaders ? undefined : outHeaders;
+                                    sentHeaders = true;
+                                    var chunk = step.value;
+                                    p1.postMessage({
+                                        sessionId: d.sessionId,
+                                        id: d.id,
+                                        kind: 'data',
+                                        chunk: chunk,
+                                        headers: hToSend
+                                    }, [chunk.buffer]);
                                 }
                                 if (step.done) {
-                                    if (!finished) {
-                                        p1.postMessage({ sessionId: d.sessionId, id: d.id, kind: 'done' });
-                                    }
+                                    p1.postMessage({ sessionId: d.sessionId, id: d.id, kind: 'done' });
                                     return;
                                 }
                                 return pump();
