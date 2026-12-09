@@ -1198,4 +1198,74 @@ class LocalChannelMultiplexerTest {
             probeCoord.shutdownNow()
         }
     }
+
+    @Test
+    fun `T5-MUX-04 LinkStateMachine skips self Wi-Fi IP hint and falls back to subnet sweep when UDP is empty`() {
+        val probePool = Executors.newFixedThreadPool(4)
+        val probeCoord = Executors.newSingleThreadExecutor()
+        try {
+            val probedSelfIp = AtomicBoolean(false)
+            val sweepCalls = AtomicInteger(0)
+            val transport = object : BridgeProbeTransport {
+                override fun probePing(host: String, port: Int, bindWifiNet: Boolean, timeoutMs: Int): BridgeProbeOutcome {
+                    if (host == "192.168.8.101") {
+                        probedSelfIp.set(true)
+                        return BridgeProbeOutcome.Timeout
+                    }
+                    if (host == "192.168.8.102" && bindWifiNet) {
+                        return BridgeProbeOutcome.Success(BridgePingMetrics(4L, 0, 0L, 0L))
+                    }
+                    return BridgeProbeOutcome.HardFailure("unreachable")
+                }
+
+                override fun discoverUdpHosts(timeoutMs: Int): List<String> = emptyList()
+
+                override fun discoverSubnetHosts(
+                    activeLanPrefixes: List<String>,
+                    skipHosts: Set<String>,
+                    port: Int,
+                    timeoutMs: Int
+                ): List<String> {
+                    sweepCalls.incrementAndGet()
+                    assertTrue(skipHosts.contains("192.168.8.101"))
+                    assertEquals(listOf("192.168.8"), activeLanPrefixes)
+                    return listOf("192.168.8.102")
+                }
+
+                override fun openBridgeSocket(host: String, port: Int, bindWifiNet: Boolean, timeoutMs: Int): BridgeSocketAttempt =
+                    BridgeSocketAttempt.Failed(true, "unused")
+
+                override fun executeBridgeHttpGet(host: String, port: Int, path: String, bindWifiNet: Boolean, timeoutMs: Int): HttpResult =
+                    HttpResult(false, 503, "")
+            }
+
+            val machine = LinkStateMachine(
+                clock = MultiplexerClock { 50_000L },
+                probePool = probePool,
+                probeCoordExecutor = probeCoord,
+                bytesCounter = AtomicLong(0L),
+                onSnapshotPublished = {},
+                transportProvider = { transport },
+                envProvider = {
+                    NetworkEnvironmentSnapshot(
+                        hasPhysicalWifi = true,
+                        wifiInterfaceName = "wlan0",
+                        isOnline = true,
+                        activeLanPrefixes = listOf("192.168.8"),
+                        localWifiIps = setOf("192.168.8.101")
+                    )
+                },
+                savedHintProvider = { "http://192.168.8.101:8765" }
+            )
+
+            val snap = machine.refreshLinkStateSync(null, "http://192.168.8.101:8765")
+            assertEquals(LinkKind.WIRELESS, snap.kind)
+            assertEquals("192.168.8.102", snap.endpointHost)
+            assertFalse("Phone must not waste probe on its own Wi-Fi IP", probedSelfIp.get())
+            assertEquals(1, sweepCalls.get())
+        } finally {
+            probePool.shutdownNow()
+            probeCoord.shutdownNow()
+        }
+    }
 }

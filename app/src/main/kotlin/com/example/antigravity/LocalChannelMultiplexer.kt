@@ -102,7 +102,8 @@ internal data class NetworkEnvironmentSnapshot(
     val hasPhysicalWifi: Boolean,
     val wifiInterfaceName: String?,
     val isOnline: Boolean,
-    val activeLanPrefixes: List<String> = emptyList()
+    val activeLanPrefixes: List<String> = emptyList(),
+    val localWifiIps: Set<String> = emptySet()
 )
 
 internal data class NetworkCandidate(
@@ -124,6 +125,7 @@ data class BridgeStreamResult(
 internal interface BridgeProbeTransport {
     fun probePing(host: String, port: Int, bindWifiNet: Boolean, timeoutMs: Int): BridgeProbeOutcome
     fun discoverUdpHosts(timeoutMs: Int): List<String>
+    fun discoverSubnetHosts(activeLanPrefixes: List<String>, skipHosts: Set<String>, port: Int, timeoutMs: Int): List<String> = emptyList()
     fun openBridgeSocket(host: String, port: Int, bindWifiNet: Boolean, timeoutMs: Int): BridgeSocketAttempt
     fun executeBridgeHttpGet(
         host: String,
@@ -155,7 +157,7 @@ object LocalChannelMultiplexer {
     private const val BUFFER_BYTES = 128 * 1024
     private const val PREFS_NAME = "antigravity_prefs"
     private const val KEY_LOCAL_BRIDGE_URL = "local_bridge_target_url"
-    private const val DEFAULT_BRIDGE_URL = "http://192.168.8.101:8765"
+    private const val DEFAULT_BRIDGE_URL = ""
 
     private val localBytesCounter = AtomicLong(0L)
 
@@ -860,23 +862,27 @@ object LocalChannelMultiplexer {
     private fun captureNetworkEnvironment(context: Context?): NetworkEnvironmentSnapshot {
         val ctx = context ?: appContext
         val wifiNet = if (ctx != null) findPhysicalWifiNetwork(ctx) else null
-        val activePrefixes = try {
+        val wifiIps = try {
             val cm = ctx?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             val lp = if (wifiNet != null && cm != null) cm.getLinkProperties(wifiNet) else null
             lp?.linkAddresses
                 ?.mapNotNull { la -> (la.address as? Inet4Address)?.takeIf { !it.isLoopbackAddress }?.hostAddress }
                 ?.filter { LocalDiscoveryManager.isPrivateOrCgnatIpv4(it) }
-                ?.map { it.substringBeforeLast('.') }
                 ?.distinct()
-                ?: emptyList()
+                ?.toSet()
+                ?: emptySet()
         } catch (_: Exception) {
-            emptyList()
+            emptySet()
         }
+        val activePrefixes = wifiIps
+            .map { it.substringBeforeLast('.') }
+            .distinct()
         return NetworkEnvironmentSnapshot(
             hasPhysicalWifi = wifiNet != null,
             wifiInterfaceName = cachedWifiInterface,
             isOnline = if (ctx != null) isAnyNetworkOnline(ctx) else true,
-            activeLanPrefixes = activePrefixes
+            activeLanPrefixes = activePrefixes,
+            localWifiIps = wifiIps
         )
     }
 
@@ -947,6 +953,19 @@ object LocalChannelMultiplexer {
 
             override fun discoverUdpHosts(timeoutMs: Int): List<String> {
                 return if (ctx != null) LocalDiscoveryManager.discoverViaUdpQuick(ctx, timeoutMs) else emptyList()
+            }
+
+            override fun discoverSubnetHosts(
+                activeLanPrefixes: List<String>,
+                skipHosts: Set<String>,
+                port: Int,
+                timeoutMs: Int
+            ): List<String> {
+                return if (ctx != null) {
+                    LocalDiscoveryManager.scanSubnetBridgeCandidates(ctx, activeLanPrefixes, skipHosts, port, timeoutMs)
+                } else {
+                    emptyList()
+                }
             }
 
             override fun openBridgeSocket(
@@ -1093,6 +1112,12 @@ internal class LinkStateMachine(
 
     @Volatile
     private var measuredAppSpeedBps = 0L
+
+    @Volatile
+    private var lastSubnetSweepEpoch = -1L
+
+    @Volatile
+    private var lastSubnetSweepElapsedMs = -60_000L
 
     private data class ActiveLinkEndpoint(
         val kind: LinkKind,
@@ -1418,11 +1443,11 @@ internal class LinkStateMachine(
             // 3. Parallel Ranked Discovery (completion-ordered with bounded global deadline)
             val rawHosts = LinkedHashSet<String>()
             val hintHost = LocalDiscoveryManager.extractHostOnly(savedLanHostHint)
-                ?.takeIf { it != "127.0.0.1" && it != "localhost" }
+                ?.takeIf { it != "127.0.0.1" && it != "localhost" && !env.localWifiIps.contains(it) }
             if (hintHost != null) rawHosts.add(hintHost)
             for (url in transport.discoverUdpHosts(timeoutMs = 180)) {
                 LocalDiscoveryManager.extractHostOnly(url)
-                    ?.takeIf { it != "127.0.0.1" && it != "localhost" }
+                    ?.takeIf { it != "127.0.0.1" && it != "localhost" && !env.localWifiIps.contains(it) }
                     ?.let { rawHosts.add(it) }
             }
 
@@ -1432,42 +1457,69 @@ internal class LinkStateMachine(
                 activeLanPrefixes = env.activeLanPrefixes
             ).filter { it != "127.0.0.1" }.take(8)
 
-            if (rankedHosts.isNotEmpty()) {
-                val winner = probeCandidatesParallel(
+            var winner = if (rankedHosts.isNotEmpty()) {
+                probeCandidatesParallel(
                     transport = transport,
                     rankedHosts = rankedHosts,
                     hasPhysicalWifi = env.hasPhysicalWifi
                 )
-                if (winner != null) {
-                    val host = winner.host
-                    val kind = LocalChannelMultiplexer.classifyBridgeLinkKind(host)
-                    val m = winner.metrics
-                    val latestEnv = if (kind == LinkKind.WIRELESS) envProvider(ctx) else env
-                    synchronized(stateCommitLock) {
-                        if (kind == LinkKind.WIRELESS && (wifiEpoch.get() != startEpoch || !latestEnv.hasPhysicalWifi)) {
-                            return commitFallbackState(latestEnv, curBytes)
-                        }
-                        consecutiveLocalMisses = 0
-                        liveTrafficFailures.set(0)
-                        activeEndpoint = ActiveLinkEndpoint(kind, host)
-                        return publish(
-                            LinkSnapshot(
-                                kind = kind,
-                                endpointHost = host,
-                                rttMs = m.rttMs,
-                                activeTunnels = m.activeTunnels,
-                                totalBytesForwarded = maxOf(m.totalBytes, curBytes),
-                                speedBps = maxOf(m.speedBps, measuredAppSpeedBps),
-                                bridgePort = bridgePort,
-                                wifiInterface = if (winner.usedWifiNet && latestEnv.hasPhysicalWifi) {
-                                    latestEnv.wifiInterfaceName
-                                } else {
-                                    null
-                                },
-                                timestampMs = clock.wallTimeMs()
-                            )
+            } else {
+                null
+            }
+
+            // 3b. Subnet /24 TCP sweep fallback when router drops UDP broadcast or PC DHCP IP changed
+            if (winner == null && env.hasPhysicalWifi && env.activeLanPrefixes.isNotEmpty()) {
+                val curEpoch = wifiEpoch.get()
+                val curNowMs = clock.elapsedMs()
+                val epochChanged = curEpoch != lastSubnetSweepEpoch
+                if (epochChanged || (curNowMs - lastSubnetSweepElapsedMs >= 12_000L)) {
+                    lastSubnetSweepEpoch = curEpoch
+                    lastSubnetSweepElapsedMs = curNowMs
+                    val subnetHits = transport.discoverSubnetHosts(
+                        activeLanPrefixes = env.activeLanPrefixes,
+                        skipHosts = env.localWifiIps,
+                        port = bridgePort,
+                        timeoutMs = 380
+                    ).filter { !rawHosts.contains(it) && it != "127.0.0.1" && !env.localWifiIps.contains(it) }
+                    if (subnetHits.isNotEmpty()) {
+                        winner = probeCandidatesParallel(
+                            transport = transport,
+                            rankedHosts = subnetHits.take(6),
+                            hasPhysicalWifi = env.hasPhysicalWifi
                         )
                     }
+                }
+            }
+
+            if (winner != null) {
+                val host = winner.host
+                val kind = LocalChannelMultiplexer.classifyBridgeLinkKind(host)
+                val m = winner.metrics
+                val latestEnv = if (kind == LinkKind.WIRELESS) envProvider(ctx) else env
+                synchronized(stateCommitLock) {
+                    if (kind == LinkKind.WIRELESS && (wifiEpoch.get() != startEpoch || !latestEnv.hasPhysicalWifi)) {
+                        return commitFallbackState(latestEnv, curBytes)
+                    }
+                    consecutiveLocalMisses = 0
+                    liveTrafficFailures.set(0)
+                    activeEndpoint = ActiveLinkEndpoint(kind, host)
+                    return publish(
+                        LinkSnapshot(
+                            kind = kind,
+                            endpointHost = host,
+                            rttMs = m.rttMs,
+                            activeTunnels = m.activeTunnels,
+                            totalBytesForwarded = maxOf(m.totalBytes, curBytes),
+                            speedBps = maxOf(m.speedBps, measuredAppSpeedBps),
+                            bridgePort = bridgePort,
+                            wifiInterface = if (winner.usedWifiNet && latestEnv.hasPhysicalWifi) {
+                                latestEnv.wifiInterfaceName
+                            } else {
+                                null
+                            },
+                            timestampMs = clock.wallTimeMs()
+                        )
+                    )
                 }
             }
 

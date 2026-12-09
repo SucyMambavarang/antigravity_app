@@ -296,9 +296,14 @@ object TransparentHistoryAccelerator {
         )
     }
 
-    fun buildAcceleratorJs(bridgeConnected: Boolean, localRelayPort: Int = LocalChannelMultiplexer.localRelayPort): String {
+    fun buildAcceleratorJs(
+        bridgeConnected: Boolean,
+        localRelayPort: Int = LocalChannelMultiplexer.localRelayPort,
+        allowRecoverReload: Boolean = false
+    ): String {
         val stateLiteral = if (bridgeConnected) "true" else "false"
         val portLiteral = if (localRelayPort > 0) localRelayPort.toString() else "0"
+        val recoverLiteral = if (allowRecoverReload) "true" else "false"
         return """
 (function() {
     try {
@@ -309,8 +314,44 @@ object TransparentHistoryAccelerator {
         if ($portLiteral > 0) {
             window.__agyLocalRelayPort = $portLiteral;
         }
+        try {
+            if (window.__agyLocalRpc) {
+                if (typeof window.__agyLocalRpc.isBridgeConnected === 'function') {
+                    window.__agyLocalBridgeConnected = !!window.__agyLocalRpc.isBridgeConnected();
+                }
+                if (typeof window.__agyLocalRpc.getRelayPort === 'function') {
+                    var livePort = Number(window.__agyLocalRpc.getRelayPort()) || 0;
+                    if (livePort > 0) window.__agyLocalRelayPort = livePort;
+                }
+            }
+        } catch (e) {}
+        if ($recoverLiteral && window.__agyLocalBridgeConnected && window.__agyLocalAccelInstalled) {
+            if (typeof window.__agyTryRecoverStuckLoading === 'function') {
+                window.__agyTryRecoverStuckLoading();
+            }
+        }
         if (window.__agyLocalAccelInstalled) return;
         window.__agyLocalAccelInstalled = true;
+
+        window.__agyTryRecoverStuckLoading = function() {
+            try {
+                if (!window.__agyLocalBridgeConnected) return;
+                var overlay = document.querySelector('.loading-overlay');
+                var overlayVisible = !!(overlay && overlay.style && overlay.style.display !== 'none' &&
+                    window.getComputedStyle(overlay).display !== 'none' &&
+                    overlay.offsetParent !== null);
+                var dimmedFrame = document.querySelector('iframe.dimmed');
+                if (!overlayVisible && !dimmedFrame) return;
+                var now = Date.now();
+                var prev = 0;
+                try { prev = Number(window.sessionStorage.getItem('__agy_lan_recover_ts') || '0') || 0; } catch (e) {}
+                if (now - prev < 8000) return;
+                try { window.sessionStorage.setItem('__agy_lan_recover_ts', String(now)); } catch (e) {}
+                setTimeout(function() {
+                    try { window.location.reload(); } catch (e) {}
+                }, 120);
+            } catch (e) {}
+        };
 
         var LOCAL_PREFIX = 'https://$PORTAL_HOST/__agy_local/api';
         var origFetch = typeof window.fetch === 'function' ? window.fetch.bind(window) : null;

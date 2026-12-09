@@ -637,6 +637,39 @@ object LocalDiscoveryManager {
         return false
     }
 
+    fun scanSubnetBridgeCandidates(
+        context: Context,
+        prefixes: List<String>,
+        skipHosts: Set<String> = emptySet(),
+        port: Int = DEFAULT_BRIDGE_PORT,
+        timeoutMs: Int = 380
+    ): List<String> {
+        if (prefixes.isEmpty()) return emptyList()
+        val wifiNet = findPhysicalWifiOrLanNetwork(context)
+        val hits = Collections.synchronizedList(ArrayList<String>())
+        val scanPool = Executors.newFixedThreadPool(48)
+        try {
+            val tasks = ArrayList<Callable<Unit>>()
+            for (prefix in prefixes.take(2)) {
+                for (hostOctet in 1..254) {
+                    val ip = "$prefix.$hostOctet"
+                    if (skipHosts.contains(ip)) continue
+                    tasks.add(Callable {
+                        if (isTcpPortOpen(ip, port, TCP_CONNECT_TIMEOUT_MS, wifiNet)) {
+                            hits.add(ip)
+                        }
+                        Unit
+                    })
+                }
+            }
+            scanPool.invokeAll(tasks, timeoutMs.toLong().coerceAtLeast(150L), TimeUnit.MILLISECONDS)
+        } catch (_: Exception) {
+        } finally {
+            scanPool.shutdownNow()
+        }
+        return synchronized(hits) { rankCandidateIps(hits, activeLanPrefixes = prefixes) }
+    }
+
     private fun probeHttpEndpoint(
         context: Context,
         baseUrl: String,

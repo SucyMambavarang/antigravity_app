@@ -71,12 +71,13 @@ class MainActivity : ComponentActivity() {
         private const val KEY_BATTERY_PROMPT_SHOWN = "battery_whitelist_prompted"
 
         // Loads original https://antigravity.google.com WebView UI via AccountSessionGuard
-        private const val DEFAULT_LOCAL_URL = "http://192.168.8.101:8765"
+        private const val DEFAULT_LOCAL_URL = ""
         private const val SPLASH_FALLBACK_TIMEOUT_MS = 3500L
         private const val SPLASH_FADE_DURATION_MS = 260L
         private const val DOUBLE_BACK_EXIT_WINDOW_MS = 2000L
         private const val BACK_DEBOUNCE_MS = 120L
         private const val LINK_MONITOR_INTERVAL_MS = 3000L
+        private const val LINK_MONITOR_CLOUD_INTERVAL_MS = 1200L
 
         private const val CHROME_UA =
             "Mozilla/5.0 (Linux; Android 15; Pixel 9 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.6998.135 Mobile Safari/537.36"
@@ -132,7 +133,12 @@ class MainActivity : ComponentActivity() {
                     checkGithubFallback = (pollTickCounter % 300 == 2)
                 )
             }
-            mainHandler.postDelayed(this, LINK_MONITOR_INTERVAL_MS)
+            val nextDelay = if (LocalChannelMultiplexer.currentSnapshot.kind == LinkKind.CLOUD) {
+                LINK_MONITOR_CLOUD_INTERVAL_MS
+            } else {
+                LINK_MONITOR_INTERVAL_MS
+            }
+            mainHandler.postDelayed(this, nextDelay)
         }
     }
 
@@ -316,9 +322,12 @@ class MainActivity : ComponentActivity() {
         mainHandler.postDelayed(splashTimeoutRunnable, SPLASH_FALLBACK_TIMEOUT_MS)
         mainHandler.postDelayed(linkMonitorRunnable, LINK_MONITOR_INTERVAL_MS)
 
-        // Start loopback proxy and await ProxyController.setProxyOverride readiness before initial WebView load
+        // Start loopback proxy and pre-warm local LAN/USB probe (bounded at 280ms) before initial WebView load
         val pendingSavedState = savedInstanceState
-        LocalChannelMultiplexer.startAsync(applicationContext) {
+        val proxyReady = AtomicBoolean(false)
+        val probeDone = AtomicBoolean(false)
+        val deadlineElapsed = AtomicBoolean(false)
+        val dispatchInitialLoad = Runnable {
             mainHandler.post {
                 if (isFinishing || isDestroyed || !::webView.isInitialized || webView.isDestroyedFlag) {
                     return@post
@@ -326,6 +335,31 @@ class MainActivity : ComponentActivity() {
                 if (initialWebLoadDispatched.compareAndSet(false, true)) {
                     performInitialWebViewLoad(pendingSavedState)
                 }
+            }
+        }
+        val prewarmTimeoutRunnable = Runnable {
+            deadlineElapsed.set(true)
+            if (proxyReady.get()) {
+                dispatchInitialLoad.run()
+            }
+        }
+        mainHandler.postDelayed(prewarmTimeoutRunnable, 280L)
+        runOnIoExecutor {
+            try {
+                LocalChannelMultiplexer.refreshLinkStateSync(applicationContext, getSavedLocalUrl())
+            } finally {
+                probeDone.set(true)
+                if (proxyReady.get()) {
+                    mainHandler.removeCallbacks(prewarmTimeoutRunnable)
+                    dispatchInitialLoad.run()
+                }
+            }
+        }
+        LocalChannelMultiplexer.startAsync(applicationContext) {
+            proxyReady.set(true)
+            if (probeDone.get() || deadlineElapsed.get()) {
+                mainHandler.removeCallbacks(prewarmTimeoutRunnable)
+                dispatchInitialLoad.run()
             }
         }
     }
@@ -415,8 +449,12 @@ class MainActivity : ComponentActivity() {
                             null
                         }
                         if (curHost?.equals(AccountSessionGuard.PORTAL_HOST, ignoreCase = true) == true) {
+                            val flippedLocal = (prev == false && bridgeConnected)
                             webView.evaluateJavascriptSafely(
-                                TransparentHistoryAccelerator.buildAcceleratorJs(bridgeConnected),
+                                TransparentHistoryAccelerator.buildAcceleratorJs(
+                                    bridgeConnected = bridgeConnected,
+                                    allowRecoverReload = flippedLocal
+                                ),
                                 null
                             )
                         }
@@ -1060,7 +1098,7 @@ class MainActivity : ComponentActivity() {
         card.addView(pcHostLabel)
 
         val pcHostInput = EditText(context).apply {
-            hint = "http://192.168.8.101:8765"
+            hint = "http://电脑局域网IP:8765 (留空自动发现)"
             setHintTextColor(Color.parseColor("#64748B"))
             setTextColor(Color.parseColor("#F8FAFC"))
             textSize = 13.5f
@@ -1408,6 +1446,16 @@ class MainActivity : ComponentActivity() {
                     TransparentHistoryAccelerator.stashRequestBody(reqId, bytes)
                 } catch (_: Exception) {
                 }
+            }
+
+            @android.webkit.JavascriptInterface
+            fun isBridgeConnected(): Boolean {
+                return TransparentHistoryAccelerator.isBridgeConnected(LocalChannelMultiplexer.currentSnapshot)
+            }
+
+            @android.webkit.JavascriptInterface
+            fun getRelayPort(): Int {
+                return LocalChannelMultiplexer.localRelayPort
             }
         }, "__agyLocalRpc")
 

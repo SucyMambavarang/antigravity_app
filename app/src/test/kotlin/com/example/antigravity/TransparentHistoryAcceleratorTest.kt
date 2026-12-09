@@ -779,4 +779,20 @@ class TransparentHistoryAcceleratorTest {
             t.join(1000)
         }
     }
+
+    @Test
+    fun `accelerator js supports live bridge query and cloud-to-lan recovery reload cleanly`() {
+        val jsRecover = TransparentHistoryAccelerator.buildAcceleratorJs(
+            bridgeConnected = true,
+            localRelayPort = 41234,
+            allowRecoverReload = true
+        )
+        assertTrue(jsRecover.contains("__agyLocalBridgeConnected = true"))
+        assertTrue(jsRecover.contains("window.__agyLocalRelayPort = 41234"))
+        assertTrue(jsRecover.contains("isBridgeConnected"))
+        assertTrue(jsRecover.contains("getRelayPort"))
+        assertTrue(jsRecover.contains("__agyTryRecoverStuckLoading"))
+        assertTrue(jsRecover.contains("if (true && window.__agyLocalBridgeConnected"))
+        assertFalse(jsRecover.contains(".innerHTML"))
+    }
 }
