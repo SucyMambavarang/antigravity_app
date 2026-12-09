@@ -1271,6 +1271,27 @@ class TestBridgeTier5Hardening(BridgeTestCase):
             self.assertTrue(res_no_fts["ok"])
             self.assertEqual(res_no_fts["totalConversations"], 1)
 
+    def test_t5_apk_metadata_does_not_cache_zero_version_when_metadata_written_later(self) -> None:
+        apk_dir = self.tmp_path / "repo" / "app" / "build" / "outputs" / "apk" / "debug"
+        apk_dir.mkdir(parents=True, exist_ok=True)
+        apk_file = apk_dir / "app-debug.apk"
+        meta_file = apk_dir / "output-metadata.json"
+        apk_file.write_bytes(b"PK\x03\x04dummy-apk")
+
+        with mock.patch.dict(os.environ, {"AGY_REPO_ROOT": str(self.tmp_path / "repo")}):
+            bridge.reset_runtime_caches_for_test()
+            m1 = bridge.get_local_apk_metadata()
+            self.assertEqual(m1["versionCode"], 0)
+
+            # Simulate Gradle writing output-metadata.json right after app-debug.apk
+            meta_file.write_text(
+                json.dumps({"elements": [{"versionCode": 21, "versionName": "2.1.0"}]}),
+                encoding="utf-8",
+            )
+            m2 = bridge.get_local_apk_metadata()
+            self.assertEqual(m2["versionCode"], 21)
+            self.assertEqual(m2["versionName"], "2.1.0")
+
 
 if __name__ == "__main__":
     unittest.main()

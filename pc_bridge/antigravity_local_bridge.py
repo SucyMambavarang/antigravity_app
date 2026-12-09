@@ -46,7 +46,7 @@ _DOCKER_NET = ipaddress.IPv4Network("172.17.0.0/16")
 
 _CACHED_UPSTREAM_PROXY: Tuple[float, Optional[Tuple[str, int]]] = (-999.0, None)
 _PROXY_LOCK = threading.Lock()
-_APK_META_CACHE: Tuple[float, Dict[str, Any]] = (0.0, {})
+_APK_META_CACHE: Tuple[Tuple[float, float], Dict[str, Any]] = ((0.0, 0.0), {})
 _APK_META_LOCK = threading.Lock()
 _CONV_SUMMARY_CACHE: Dict[Tuple[str, str], Tuple[int, int, Dict[str, Any]]] = {}
 _CONV_CACHE_LOCK = threading.Lock()
@@ -102,7 +102,7 @@ def reset_runtime_caches_for_test() -> None:
     with _PROXY_LOCK:
         _CACHED_UPSTREAM_PROXY = (-999.0, None)
     with _APK_META_LOCK:
-        _APK_META_CACHE = (0.0, {})
+        _APK_META_CACHE = ((0.0, 0.0), {})
     with _CONV_CACHE_LOCK:
         _CONV_SUMMARY_CACHE.clear()
     with _STATS_LOCK:
@@ -123,9 +123,15 @@ def get_local_apk_metadata() -> Dict[str, Any]:
         return {"available": False, "versionCode": 0, "versionName": "0.0.0"}
 
     mtime = apk_path.stat().st_mtime
+    meta_mtime = meta_json_path.stat().st_mtime if meta_json_path.is_file() else 0.0
     apk_path_str = str(apk_path)
+    cache_key = (mtime, meta_mtime)
     with _APK_META_LOCK:
-        if _APK_META_CACHE[0] == mtime and _APK_META_CACHE[1].get("apkPath") == apk_path_str:
+        if (
+            _APK_META_CACHE[0] == cache_key
+            and _APK_META_CACHE[1].get("apkPath") == apk_path_str
+            and int(_APK_META_CACHE[1].get("versionCode") or 0) > 0
+        ):
             return _APK_META_CACHE[1]
 
     version_code = 0
@@ -162,8 +168,9 @@ def get_local_apk_metadata() -> Dict[str, Any]:
         "updatedAt": int(mtime * 1000),
         "apkPath": apk_path_str,
     }
-    with _APK_META_LOCK:
-        _APK_META_CACHE = (mtime, info)
+    if version_code > 0:
+        with _APK_META_LOCK:
+            _APK_META_CACHE = (cache_key, info)
     return info
 
 
