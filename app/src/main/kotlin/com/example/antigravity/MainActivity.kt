@@ -1658,6 +1658,15 @@ class MainActivity : ComponentActivity() {
                     val urlStr = uri.toString()
                     val lockedIdx = getLockedAccountIndex() ?: 0
                     val isRedirect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) request.isRedirect else false
+                    val hostLower = uri.host?.lowercase().orEmpty()
+                    val pathStr = uri.path.orEmpty()
+                    if (!isRedirect && (hostLower.contains("accounts.google.com") ||
+                            pathStr.startsWith("/oauth") ||
+                            pathStr.startsWith("/signin") ||
+                            AccountSessionGuard.extractAccountIndex(urlStr) != null)
+                    ) {
+                        pendingAccountSwitch = true
+                    }
                     return when (
                         val decision = AccountSessionGuard.evaluateNavigation(
                             url = urlStr,
@@ -1678,7 +1687,7 @@ class MainActivity : ComponentActivity() {
                                     if (pendingAccountSwitch) {
                                         if (idx != null) saveLockedAccountIndex(idx)
                                         pendingAccountSwitch = false
-                                    } else if (!isRedirect && idx != null && (idx > 0 || getLockedAccountIndex() == null)) {
+                                    } else if (!isRedirect && idx != null) {
                                         saveLockedAccountIndex(idx)
                                     }
                                 }

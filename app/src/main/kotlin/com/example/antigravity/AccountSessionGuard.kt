@@ -482,8 +482,8 @@ object AccountSessionGuard {
             var origSetItem = window.Storage.prototype.setItem;
             window.Storage.prototype.setItem = function(key, value) {
                 try {
-                    if (this === window.sessionStorage && key === storageKey && window.__agyLockedSessionIndex > 0) {
-                        return origSetItem.call(this, key, String(window.__agyLockedSessionIndex));
+                    if (this === window.sessionStorage && key === storageKey && /^\d+${'$'}/.test(String(value))) {
+                        window.__agyLockedSessionIndex = parseInt(String(value), 10);
                     }
                 } catch (e) {}
                 return origSetItem.apply(this, arguments);

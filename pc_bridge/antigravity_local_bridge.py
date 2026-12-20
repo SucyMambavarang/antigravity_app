@@ -802,6 +802,11 @@ def _query_fts_matching_cids(conn: sqlite3.Connection, query_text: str) -> Set[s
     return matched
 
 
+_CONV_LIST_CACHE_LOCK = threading.Lock()
+_CONV_LIST_CACHE: Dict[Tuple[int, int, str, str, str], Tuple[float, Dict[str, Any]]] = {}
+_CONV_LIST_CACHE_TTL_SEC = 2.0
+
+
 def list_conversations_fast(
     limit: int = 50,
     offset: int = 0,
@@ -813,6 +818,12 @@ def list_conversations_fast(
     resolved_brain = _get_brain_dir(brain_dir)
     brain_key = str(resolved_brain)
     resolved_db = _get_summaries_db_path(db_path)
+    cache_key = (int(limit), int(offset), (query or "").strip().lower(), brain_key, str(resolved_db))
+    now_mono = time.monotonic()
+    with _CONV_LIST_CACHE_LOCK:
+        cached = _CONV_LIST_CACHE.get(cache_key)
+        if cached and (now_mono - cached[0]) < _CONV_LIST_CACHE_TTL_SEC:
+            return cached[1]
 
     db_map: Dict[str, Dict[str, Any]] = {}
     fts_matched_cids: Set[str] = set()
@@ -943,13 +954,18 @@ def list_conversations_fast(
         total_conversations = len(candidates)
         page_items = [_build_item(entry) for entry in candidates[clamped_offset : clamped_offset + clamped_limit]]
 
-    return {
+    res = {
         "ok": True,
         "totalConversations": total_conversations,
         "source": "db+jsonl" if db_loaded else "jsonl",
         "loadMs": round((time.perf_counter() - t0) * 1000, 1),
         "items": page_items,
     }
+    with _CONV_LIST_CACHE_LOCK:
+        if len(_CONV_LIST_CACHE) > 32:
+            _CONV_LIST_CACHE.clear()
+        _CONV_LIST_CACHE[cache_key] = (time.monotonic(), res)
+    return res
 
 
 def _parse_jsonl_chunk(raw_chunk: bytes, drop_first_partial: bool) -> List[Dict[str, Any]]:
