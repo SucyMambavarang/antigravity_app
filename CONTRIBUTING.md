@@ -32,12 +32,12 @@ We are committed to providing a friendly, safe, and welcoming environment for ev
 1. **Fork the Repository**: Click the "Fork" button at the top right of the GitHub repository.
 2. **Clone your Fork**:
    ```bash
-   git clone https://github.com/<your-username>/antigravity-mobile.git
-   cd antigravity-mobile
+   git clone https://github.com/<your-username>/antigravity_app.git
+   cd antigravity_app
    ```
 3. **Configure Upstream Remote**:
    ```bash
-   git remote add upstream https://github.com/google-antigravity/antigravity-mobile.git
+   git remote add upstream https://github.com/SucyMambavarang/antigravity_app.git
    git fetch upstream
    ```
 
@@ -147,13 +147,16 @@ We follow the [Conventional Commits](https://www.conventionalcommits.org/) speci
 Before submitting your pull request, run the test and build verification suite:
 
 ```bash
-# 1. Run unit tests
-./gradlew test
+# 1. Run Android JVM unit tests
+./gradlew testDebugUnitTest
 
 # 2. Build debug APK
 ./gradlew assembleDebug
 
-# 3. Check code formatting and linting
+# 3. Run PC Bridge Python unit tests (Python 3.10+)
+python -m unittest discover -s pc_bridge/tests -p "test_*.py" -v
+
+# 4. Check code formatting and linting (optional)
 ./gradlew lint
 ```
 

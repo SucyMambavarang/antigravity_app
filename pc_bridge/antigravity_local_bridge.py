@@ -1365,6 +1365,11 @@ class TunnelTCPHandler(socketserver.BaseRequestHandler):
             self._handle_local_ls_rpc(local_path[len("/api/ls/"):], header_buf)
             return
 
+        # 0c. Create a new Antigravity conversation via the LS (`POST /api/conversation/new`)
+        if method == "POST" and local_path.startswith("/api/conversation/new"):
+            self._handle_conversation_new()
+            return
+
         # 0. O(1) Direct Local Conversation Records API (`GET /api/conversations` & `GET /api/conversation/<id>`)
         if method in ("GET", "HEAD") and local_path.startswith("/api/conversations"):
             parsed_u = urllib.parse.urlparse(local_path)
@@ -1602,17 +1607,18 @@ class TunnelTCPHandler(socketserver.BaseRequestHandler):
 
     @staticmethod
     def _discover_active_language_server() -> Optional[Tuple[int, str]]:
-        daemon_dir = Path.home() / ".gemini" / "antigravity" / "daemon"
-        if not daemon_dir.is_dir():
+        hub_files = []
+        for sub in ("antigravity", "antigravity-insiders"):
+            daemon_dir = Path.home() / ".gemini" / sub / "daemon"
+            if not daemon_dir.is_dir():
+                continue
+            try:
+                hub_files.extend(daemon_dir.glob("hub_*.json"))
+            except OSError:
+                continue
+        if not hub_files:
             return None
-        try:
-            hub_files = sorted(
-                daemon_dir.glob("hub_*.json"),
-                key=lambda p: p.stat().st_mtime,
-                reverse=True,
-            )
-        except OSError:
-            return None
+        hub_files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
         for hub_file in hub_files[:12]:
             try:
                 data = json.loads(hub_file.read_text(encoding="utf-8"))
@@ -1725,6 +1731,56 @@ class TunnelTCPHandler(socketserver.BaseRequestHandler):
         except Exception:
             try:
                 self._send_json_response("POST", {"ok": False, "error": "language_server_error"}, "502 Bad Gateway")
+            except Exception:
+                pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def _handle_conversation_new(self) -> None:
+        """Create a fresh Antigravity conversation (cascade) and return its cascadeId."""
+        ls_info = self._discover_active_language_server()
+        if not ls_info:
+            self._send_json_response("POST", {"ok": False, "error": "language_server_unavailable"}, "503 Service Unavailable")
+            return
+        ls_port, csrf_token = ls_info
+        conn: Optional[http.client.HTTPConnection] = None
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", ls_port, timeout=30)
+            payload = json.dumps({"source": "CORTEX_TRAJECTORY_SOURCE_SDK"}).encode("utf-8")
+            req_headers = {
+                "Content-Type": "application/json",
+                "Connect-Protocol-Version": "1",
+                "x-codeium-csrf-token": csrf_token,
+            }
+            conn.request(
+                "POST",
+                "/exa.language_server_pb.LanguageServerService/StartCascade",
+                body=payload,
+                headers=req_headers,
+            )
+            resp = conn.getresponse()
+            raw = resp.read()
+            try:
+                data = json.loads(raw.decode("utf-8", errors="replace") or "{}")
+            except ValueError:
+                data = {}
+            cascade_id = data.get("cascadeId") if isinstance(data, dict) else None
+            if resp.status == 200 and cascade_id:
+                self._send_json_response("POST", {"ok": True, "cascadeId": cascade_id}, "200 OK")
+            else:
+                detail = data if data else raw[:300].decode("utf-8", errors="replace")
+                self._send_json_response(
+                    "POST",
+                    {"ok": False, "error": "start_cascade_failed", "status": resp.status, "detail": detail},
+                    "502 Bad Gateway",
+                )
+        except Exception as exc:
+            try:
+                self._send_json_response("POST", {"ok": False, "error": "language_server_error", "detail": str(exc)}, "502 Bad Gateway")
             except Exception:
                 pass
         finally:

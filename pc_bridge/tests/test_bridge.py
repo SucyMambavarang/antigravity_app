@@ -1292,6 +1292,55 @@ class TestBridgeTier5Hardening(BridgeTestCase):
             self.assertEqual(m2["versionCode"], 21)
             self.assertEqual(m2["versionName"], "2.1.0")
 
+    def test_t5_conversation_new_endpoint_and_insiders_discovery(self) -> None:
+        # 1. Start a mock language_server HTTP endpoint for StartCascade
+        received: Dict[str, Any] = {}
+
+        class _MockLSHandler(socketserver.BaseRequestHandler):
+            def handle(self) -> None:
+                raw = self.request.recv(4096).decode("utf-8", errors="replace")
+                received["raw"] = raw
+                body = json.dumps({"cascadeId": "mock-cascade-uuid-1234"}).encode("utf-8")
+                resp = (
+                    f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                    f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+                ).encode("latin-1") + body
+                self.request.sendall(resp)
+
+        ls_srv = bridge.ThreadedTCPServer(("127.0.0.1", 0), _MockLSHandler)
+        ls_port = ls_srv.server_address[1]
+        ls_thread = threading.Thread(target=ls_srv.serve_forever, daemon=True)
+        ls_thread.start()
+        try:
+            fake_home = self.tmp_path / "fake_home"
+            insiders_daemon = fake_home / ".gemini" / "antigravity-insiders" / "daemon"
+            insiders_daemon.mkdir(parents=True, exist_ok=True)
+            (insiders_daemon / "hub_mock.json").write_text(
+                json.dumps({"httpPort": ls_port, "csrfToken": "tok-insiders-99"}),
+                encoding="utf-8",
+            )
+            with mock.patch("pathlib.Path.home", return_value=fake_home):
+                discovered = bridge.TunnelTCPHandler._discover_active_language_server()
+                self.assertEqual(discovered, (ls_port, "tok-insiders-99"))
+
+                status, _, body = self._http_request("POST", "/api/conversation/new")
+                self.assertEqual(status, 200)
+                parsed = json.loads(body.decode("utf-8"))
+                self.assertTrue(parsed["ok"])
+                self.assertEqual(parsed["cascadeId"], "mock-cascade-uuid-1234")
+                self.assertIn("tok-insiders-99", received.get("raw", ""))
+
+            # 2. When no language_server is discoverable, returns 503 cleanly
+            empty_home = self.tmp_path / "empty_home"
+            empty_home.mkdir(parents=True, exist_ok=True)
+            with mock.patch("pathlib.Path.home", return_value=empty_home):
+                st_503, _, body_503 = self._http_request("POST", "/api/conversation/new")
+                self.assertEqual(st_503, 503)
+                self.assertEqual(json.loads(body_503.decode("utf-8"))["error"], "language_server_unavailable")
+        finally:
+            ls_srv.shutdown()
+            ls_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
