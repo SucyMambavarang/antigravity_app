@@ -795,4 +795,21 @@ class TransparentHistoryAcceleratorTest {
         assertTrue(jsRecover.contains("if (true && window.__agyLocalBridgeConnected"))
         assertFalse(jsRecover.contains(".innerHTML"))
     }
+
+    @Test
+    fun `accelerator js intercepts new ProxyCommand and StreamProxyCommand XHR RPCs safely`() {
+        val js = TransparentHistoryAccelerator.buildAcceleratorJs(
+            bridgeConnected = true,
+            localRelayPort = 43210
+        )
+        assertTrue(js.contains("XMLHttpRequest.prototype"))
+        assertTrue(js.contains("ProxyCommand"))
+        assertTrue(js.contains("StreamProxyCommand"))
+        assertTrue(js.contains("application/json+protobuf"))
+        assertTrue(js.contains("normalizeBase64"))
+        assertTrue(js.contains("extractHeaderFromPairs"))
+        assertTrue(js.contains("window.__agyLocalRelayPort = 43210"))
+        assertFalse(js.contains(".innerHTML"))
+        assertFalse(Regex("""\beval\s*\(""").containsMatchIn(js))
+    }
 }

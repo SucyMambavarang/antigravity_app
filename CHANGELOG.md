@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [2.1.3] - 2026-12-21
+
+### Fixed
+- **New-Generation Remote Control SPA Local Acceleration (`ProxyCommand` / `StreamProxyCommand`)**: Google upgraded `antigravity.google.com/u/<idx>/remote/...` to a main-frame SPA that no longer renders inside the `antigravity.static.usercontent.goog` iframe or uses `MessageChannel`. Added `XMLHttpRequest.prototype` interception in `TransparentHistoryAccelerator` to parse JSPB `ProxyCommand` (unary) and `StreamProxyCommand` (server-streaming) calls targeting `/exa.language_server_pb.*` and route them over the existing single loopback WebSocket (`ws://127.0.0.1:<relayPort>/__agy_ls_mux`), eliminating `The instance is unreachable` / `tunnel session closed` stalls.
+- **Empty JSON Unary Safety**: Automatically sends `{}` (`e30=`) when an intercepted unary JSON RPC carries a zero-length payload so `language_server` does not return HTTP 400.
+
+---
+
 ## [2.1.2] - 2026-12-21
 
 ### Added

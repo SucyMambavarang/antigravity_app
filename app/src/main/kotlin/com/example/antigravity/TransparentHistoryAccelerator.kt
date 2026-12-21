@@ -673,9 +673,39 @@ object TransparentHistoryAccelerator {
                 }, 400);
             }
 
+            function normalizeBase64(b64) {
+                if (!b64 || typeof b64 !== 'string') return '';
+                var s = b64.replace(/-/g, '+').replace(/_/g, '/').replace(/\s+/g, '');
+                var mod = s.length % 4;
+                if (mod === 2) s += '==';
+                else if (mod === 3) s += '=';
+                return s;
+            }
+
+            function extractHeaderFromPairs(headersField, targetName) {
+                if (!headersField) return '';
+                var target = String(targetName || '').toLowerCase();
+                if (Array.isArray(headersField)) {
+                    for (var i = 0; i < headersField.length; i++) {
+                        var pair = headersField[i];
+                        if (Array.isArray(pair) && pair.length >= 2 && String(pair[0] || '').toLowerCase() === target) {
+                            return String(pair[1] || '');
+                        }
+                    }
+                } else if (typeof headersField === 'object') {
+                    for (var k in headersField) {
+                        if (Object.prototype.hasOwnProperty.call(headersField, k) && k.toLowerCase() === target) {
+                            return String(headersField[k] || '');
+                        }
+                    }
+                }
+                return '';
+            }
+
             function base64ToUint8(b64) {
-                if (!b64) return new Uint8Array(0);
-                var bin = atob(b64);
+                var clean = normalizeBase64(b64);
+                if (!clean) return new Uint8Array(0);
+                var bin = atob(clean);
                 var n = bin.length;
                 var out = new Uint8Array(n);
                 for (var i = 0; i < n; i++) out[i] = bin.charCodeAt(i);
@@ -726,27 +756,36 @@ object TransparentHistoryAccelerator {
                             if (entry.status >= 200 && entry.status < 300) {
                                 maybeRevealLocalWorkspace();
                             }
+                            if (typeof entry.onHdr === 'function') {
+                                entry.onHdr(entry.status, msg.ct || 'application/proto');
+                            }
                         } else if (msg.t === 'data') {
-                            var chunk = base64ToUint8(msg.b64 || '');
-                            if (entry.isStream) {
-                                if (chunk.length > 0) {
-                                    entry.emittedAny = true;
-                                    var h = entry.sentHeaders ? undefined : entry.headers;
-                                    entry.sentHeaders = true;
-                                    entry.p1.postMessage({
-                                        sessionId: entry.sessionId,
-                                        id: entry.msgId,
-                                        kind: 'data',
-                                        chunk: chunk,
-                                        headers: h
-                                    }, [chunk.buffer]);
-                                }
+                            if (typeof entry.onData === 'function') {
+                                entry.onData(msg.b64 || '');
                             } else {
-                                entry.chunks = appendBytes(entry.chunks, chunk);
+                                var chunk = base64ToUint8(msg.b64 || '');
+                                if (entry.isStream) {
+                                    if (chunk.length > 0) {
+                                        entry.emittedAny = true;
+                                        var h = entry.sentHeaders ? undefined : entry.headers;
+                                        entry.sentHeaders = true;
+                                        entry.p1.postMessage({
+                                            sessionId: entry.sessionId,
+                                            id: entry.msgId,
+                                            kind: 'data',
+                                            chunk: chunk,
+                                            headers: h
+                                        }, [chunk.buffer]);
+                                    }
+                                } else {
+                                    entry.chunks = appendBytes(entry.chunks, chunk);
+                                }
                             }
                         } else if (msg.t === 'end') {
                             delete muxInflight[msg.id];
-                            if (entry.isStream) {
+                            if (typeof entry.onEnd === 'function') {
+                                entry.onEnd();
+                            } else if (entry.isStream) {
                                 entry.p1.postMessage({ sessionId: entry.sessionId, id: entry.msgId, kind: 'done' });
                             } else {
                                 var full = entry.chunks || new Uint8Array(0);
@@ -1025,6 +1064,341 @@ object TransparentHistoryAccelerator {
                 } catch (e) {}
                 return mc;
             };
+
+            // Intercept new-generation main-frame ProxyCommand / StreamProxyCommand XHR RPCs
+            if (typeof window.XMLHttpRequest === 'function' && window.XMLHttpRequest.prototype) {
+                var XhrProto = window.XMLHttpRequest.prototype;
+                var origXhrOpen = XhrProto.open;
+                var origXhrSetHeader = XhrProto.setRequestHeader;
+                var origXhrSend = XhrProto.send;
+                var origXhrAbort = XhrProto.abort;
+                var PROXY_CMD_RE = /\/\${'$'}rpc\/devtools_jetski_boq_api_proto\.ApiService\/(ProxyCommand|StreamProxyCommand)(?:\?|$)/;
+
+                function refreshLiveBridgeState() {
+                    try {
+                        if (window.__agyLocalRpc) {
+                            if (typeof window.__agyLocalRpc.isBridgeConnected === 'function') {
+                                window.__agyLocalBridgeConnected = !!window.__agyLocalRpc.isBridgeConnected();
+                            }
+                            if (typeof window.__agyLocalRpc.getRelayPort === 'function') {
+                                var lp = Number(window.__agyLocalRpc.getRelayPort()) || 0;
+                                if (lp > 0) window.__agyLocalRelayPort = lp;
+                            }
+                        }
+                    } catch (e) {}
+                }
+
+                XhrProto.open = function(method, url) {
+                    this.__agyXhrMethod = String(method || '').toUpperCase();
+                    this.__agyXhrUrl = String(url || '');
+                    this.__agyXhrReqHeaders = Object.create(null);
+                    this.__agyXhrAbortFn = null;
+                    return origXhrOpen.apply(this, arguments);
+                };
+
+                XhrProto.setRequestHeader = function(name, value) {
+                    if (this.__agyXhrReqHeaders && name != null) {
+                        this.__agyXhrReqHeaders[String(name).toLowerCase()] = String(value || '');
+                    }
+                    return origXhrSetHeader.apply(this, arguments);
+                };
+
+                XhrProto.abort = function() {
+                    if (typeof this.__agyXhrAbortFn === 'function') {
+                        var fn = this.__agyXhrAbortFn;
+                        this.__agyXhrAbortFn = null;
+                        try { fn(); } catch (e) {}
+                        return;
+                    }
+                    return origXhrAbort.apply(this, arguments);
+                };
+
+                XhrProto.send = function(body) {
+                    var xhr = this;
+                    var url = xhr.__agyXhrUrl || '';
+                    if (xhr.__agyXhrMethod !== 'POST' || !url) {
+                        return origXhrSend.apply(xhr, arguments);
+                    }
+                    var m = PROXY_CMD_RE.exec(url);
+                    if (!m) {
+                        return origXhrSend.apply(xhr, arguments);
+                    }
+
+                    refreshLiveBridgeState();
+                    if (!window.__agyLocalBridgeConnected || !(window.__agyLocalRelayPort > 0) || typeof WebSocket !== 'function') {
+                        return origXhrSend.apply(xhr, arguments);
+                    }
+
+                    var parsed = null;
+                    try {
+                        if (typeof body === 'string' && body.length > 2) {
+                            parsed = JSON.parse(body);
+                        }
+                    } catch (e) {}
+                    if (!Array.isArray(parsed) || parsed.length < 2) {
+                        return origXhrSend.apply(xhr, arguments);
+                    }
+
+                    var rpcPath = parsed[1];
+                    if (typeof rpcPath !== 'string' || rpcPath.indexOf('/exa.language_server_pb.') !== 0) {
+                        return origXhrSend.apply(xhr, arguments);
+                    }
+
+                    var isStream = (m[1] === 'StreamProxyCommand');
+                    var inCt = extractHeaderFromPairs(parsed[3], 'content-type') ||
+                        (isStream ? 'application/connect+proto' : 'application/proto');
+                    var outCt = isStream
+                        ? (inCt.indexOf('connect+') >= 0 ? inCt : (inCt.indexOf('json') >= 0 ? 'application/connect+json' : 'application/connect+proto'))
+                        : inCt;
+                    var rawB64 = (typeof parsed[2] === 'string') ? normalizeBase64(parsed[2]) : '';
+                    var wireB64 = rawB64;
+                    if (!isStream && !rawB64 && outCt.toLowerCase().indexOf('json') >= 0) {
+                        wireB64 = 'e30=';
+                    } else if (isStream) {
+                        try {
+                            var rawBytes = rawB64 ? base64ToUint8(rawB64) : new Uint8Array(0);
+                            var wrapped = wrapConnectEnvelope(rawBytes);
+                            wireB64 = uint8ToBase64(wrapped);
+                        } catch (e) {
+                            return origXhrSend.apply(xhr, arguments);
+                        }
+                    }
+
+                    var state = {
+                        readyState: 1,
+                        status: 0,
+                        statusText: '',
+                        responseText: '',
+                        responseHeaders: { 'content-type': 'application/json+protobuf' }
+                    };
+                    var overriddenProps = [
+                        'readyState', 'status', 'statusText', 'responseText', 'response',
+                        'responseURL', 'getResponseHeader', 'getAllResponseHeaders'
+                    ];
+                    var cleared = false;
+                    function clearOverrides() {
+                        if (cleared) return;
+                        cleared = true;
+                        for (var i = 0; i < overriddenProps.length; i++) {
+                            try { delete xhr[overriddenProps[i]]; } catch (e) {}
+                        }
+                    }
+
+                    function defineProp(name, getter) {
+                        Object.defineProperty(xhr, name, {
+                            configurable: true,
+                            enumerable: true,
+                            get: getter
+                        });
+                    }
+                    try {
+                        defineProp('readyState', function() { return state.readyState; });
+                        defineProp('status', function() { return state.status; });
+                        defineProp('statusText', function() { return state.statusText; });
+                        defineProp('responseText', function() { return state.responseText; });
+                        defineProp('response', function() { return state.responseText; });
+                        defineProp('responseURL', function() { return url; });
+                        Object.defineProperty(xhr, 'getResponseHeader', {
+                            configurable: true,
+                            value: function(hName) {
+                                var key = String(hName || '').toLowerCase();
+                                return Object.prototype.hasOwnProperty.call(state.responseHeaders, key)
+                                    ? state.responseHeaders[key]
+                                    : null;
+                            }
+                        });
+                        Object.defineProperty(xhr, 'getAllResponseHeaders', {
+                            configurable: true,
+                            value: function() {
+                                var lines = [];
+                                for (var k in state.responseHeaders) {
+                                    if (Object.prototype.hasOwnProperty.call(state.responseHeaders, k)) {
+                                        lines.push(k + ': ' + state.responseHeaders[k]);
+                                    }
+                                }
+                                return lines.join('\r\n');
+                            }
+                        });
+                    } catch (defErr) {
+                        clearOverrides();
+                        return origXhrSend.apply(xhr, arguments);
+                    }
+
+                    function emitEvent(type) {
+                        try {
+                            xhr.dispatchEvent(new Event(type));
+                        } catch (e) {}
+                    }
+
+                    var muxId = muxNextId++;
+                    var aborted = false;
+                    var finished = false;
+                    var emittedCount = 0;
+                    var streamOpened = false;
+                    var respStatus = 200;
+                    var respCt = outCt;
+                    var unaryChunks = null;
+
+                    function fallbackToCloud() {
+                        if (aborted || finished || emittedCount > 0) return;
+                        finished = true;
+                        xhr.__agyXhrAbortFn = null;
+                        clearOverrides();
+                        try {
+                            origXhrSend.call(xhr, body);
+                        } catch (e) {}
+                    }
+
+                    xhr.__agyXhrAbortFn = function() {
+                        if (aborted || finished) return;
+                        aborted = true;
+                        finished = true;
+                        if (muxInflight[muxId]) {
+                            delete muxInflight[muxId];
+                            if (muxWs && muxWs.readyState === 1) {
+                                try { muxWs.send(JSON.stringify({ t: 'abort', id: muxId })); } catch (e) {}
+                            }
+                        }
+                        state.readyState = 4;
+                        emitEvent('readystatechange');
+                        emitEvent('abort');
+                        emitEvent('loadend');
+                    };
+
+                    getMuxSocket(function(ws, err) {
+                        if (aborted || finished) return;
+                        if (!ws || err) {
+                            fallbackToCloud();
+                            return;
+                        }
+                        muxInflight[muxId] = {
+                            id: muxId,
+                            isStream: isStream,
+                            status: 200,
+                            emittedAny: false,
+                            onHdr: function(st, ct) {
+                                respStatus = st || 200;
+                                respCt = ct || outCt;
+                                if (isStream && respStatus >= 200 && respStatus < 300) {
+                                    state.status = respStatus;
+                                    state.statusText = 'OK';
+                                    state.responseHeaders['content-type'] = 'application/json+protobuf';
+                                    state.readyState = 2;
+                                    emitEvent('readystatechange');
+                                    streamOpened = true;
+                                    state.responseText = '[[';
+                                    state.readyState = 3;
+                                    emitEvent('readystatechange');
+                                }
+                            },
+                            onData: function(chunkB64) {
+                                if (aborted || finished) return;
+                                if (!chunkB64) return;
+                                if (isStream) {
+                                    if (respStatus >= 400) return;
+                                    if (!streamOpened) {
+                                        state.status = respStatus;
+                                        state.statusText = 'OK';
+                                        state.responseHeaders['content-type'] = 'application/json+protobuf';
+                                        state.readyState = 2;
+                                        emitEvent('readystatechange');
+                                        streamOpened = true;
+                                        state.responseText = '[[';
+                                    }
+                                    var frameHeaders = emittedCount === 0 ? [['content-type', respCt]] : [];
+                                    var elem = JSON.stringify([normalizeBase64(chunkB64), frameHeaders]);
+                                    state.responseText += (emittedCount > 0 ? ',' : '') + elem;
+                                    emittedCount++;
+                                    this.emittedAny = true;
+                                    state.readyState = 3;
+                                    emitEvent('readystatechange');
+                                } else {
+                                    unaryChunks = appendBytes(unaryChunks, base64ToUint8(chunkB64));
+                                }
+                            },
+                            onEnd: function() {
+                                if (aborted || finished) return;
+                                if (isStream) {
+                                    if (!streamOpened && respStatus >= 400) {
+                                        fallbackToCloud();
+                                        return;
+                                    }
+                                    finished = true;
+                                    xhr.__agyXhrAbortFn = null;
+                                    if (!streamOpened) {
+                                        state.status = respStatus;
+                                        state.statusText = 'OK';
+                                        state.responseHeaders['content-type'] = 'application/json+protobuf';
+                                        state.responseText = '[[]]';
+                                    } else {
+                                        state.responseText += ']]';
+                                    }
+                                    state.readyState = 4;
+                                    emitEvent('readystatechange');
+                                    emitEvent('load');
+                                    emitEvent('loadend');
+                                } else {
+                                    if (respStatus === 502 || respStatus === 503) {
+                                        fallbackToCloud();
+                                        return;
+                                    }
+                                    finished = true;
+                                    xhr.__agyXhrAbortFn = null;
+                                    var full = unaryChunks || new Uint8Array(0);
+                                    if (respStatus >= 400) {
+                                        state.status = respStatus;
+                                        state.statusText = 'HTTP ' + respStatus;
+                                        state.responseHeaders['content-type'] = 'application/json+protobuf';
+                                        state.responseText = '';
+                                    } else {
+                                        emittedCount = 1;
+                                        state.status = respStatus;
+                                        state.statusText = 'OK';
+                                        state.responseHeaders['content-type'] = 'application/json+protobuf';
+                                        state.responseText = JSON.stringify([
+                                            uint8ToBase64(full),
+                                            [['content-type', respCt]]
+                                        ]);
+                                    }
+                                    state.readyState = 2;
+                                    emitEvent('readystatechange');
+                                    state.readyState = 4;
+                                    emitEvent('readystatechange');
+                                    emitEvent('load');
+                                    emitEvent('loadend');
+                                }
+                            },
+                            onFinish: function() {},
+                            onError: function(errObj, emitted) {
+                                if (aborted || finished) return;
+                                if (!emitted && emittedCount === 0) {
+                                    fallbackToCloud();
+                                    return;
+                                }
+                                finished = true;
+                                xhr.__agyXhrAbortFn = null;
+                                state.status = 0;
+                                state.readyState = 4;
+                                emitEvent('readystatechange');
+                                emitEvent('error');
+                                emitEvent('loadend');
+                            }
+                        };
+                        try {
+                            ws.send(JSON.stringify({
+                                t: 'req',
+                                id: muxId,
+                                path: rpcPath,
+                                ct: outCt,
+                                b64: wireB64
+                            }));
+                        } catch (sendErr) {
+                            delete muxInflight[muxId];
+                            fallbackToCloud();
+                        }
+                    });
+                };
+            }
         }
     } catch (e) {}
 })();
